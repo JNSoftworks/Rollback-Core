@@ -1,3 +1,32 @@
+## JN Softworks fork
+
+This branch is a fork of [gregorik/Rollback-Core](https://github.com/gregorik/Rollback-Core) (MIT, by GregOrigin).
+It starts from upstream commit `e062e11` (base version **1.0.0**) and adds 11 determinism and correctness fixes,
+plus a precise floating point setting for the module. It was **not** rebased onto 1.1.x.
+Upstream 1.1.x already fixed part of this: items 6, 7 and 8 are equivalent, and items 1, 3 and 9 are fixed in part.
+Fixes by Jaber Neto / JN Softworks. The original MIT license and the author's copyright are unchanged.
+
+| # | Defect in 1.0.0 | Effect |
+|---|---|---|
+| 1 | `URollbackMovementComponent` uses a Chaos sweep and a hardcoded timestep | not deterministic; marked as such |
+| 2 | Replay read live keyboard input for frames with no buffered input | replay rewrote the past |
+| 3 | Input sent as `float` over the network but compared as `double` | phantom rollbacks and real divergence |
+| 4 | Entity order followed spawn order | peers disagreed on tick order |
+| 5 | Desync checksum left out Location, Rotation and Velocity | missed exactly what matters |
+| 6 | Velocity saved in the snapshot but never restored | incomplete state |
+| 7 | Float accumulator with no cap on steps per tick | a hitch spiraled |
+| 8 | Buffer eviction leaked with non-contiguous frames | memory grew without bound |
+| 9 | Snapshot serialized object references as strings | slow; checksum depended on object names |
+| 10 | Global RNG in the loss simulator; debug draw inside replay | not reproducible; duplicated effects |
+| 11 | Snapshot saved after the tick, but rollback replayed from the loaded frame | every rollback simulated one frame twice |
+
+Two API changes follow from this: `IRollbackEntity::RollbackTick(float, int32 Frame, bool bIsReplay)` and
+`IRollbackEntity::GetRollbackEntityId()`. Also in this fork: `FPSemantics = Precise` in `RollbackCore.Build.cs`,
+and the `RollbackCore.Network.PeerDisconnect` test now lets the listening peer read its socket before asserting.
+Contract for entities: the snapshot saved under frame F is the state F *starts* from.
+
+---
+
 <div align="center">
 
 # Rollback Core
@@ -247,10 +276,9 @@ Every world running this plugin gets two world subsystems (`URollbackManager` an
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-> **Calix fork:** upstream saved *after* the tick (the end of N under N) but
+> **JN Softworks fork:** upstream 1.0.0 saved *after* the tick (the end of N under N) but
 > replayed from N, so every rollback simulated frame N twice. The fork saves
-> first; N is the first frame whose input changed. See
-> `Docs/RollbackCore_Fork_LEIA-ME.md` in the game project.
+> first; N is the first frame whose input changed.
 
 ### Why `SaveGame` reflection?
 
