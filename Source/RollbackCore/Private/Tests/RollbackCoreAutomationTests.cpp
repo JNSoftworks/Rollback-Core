@@ -1,4 +1,10 @@
 // Copyright (c) 2026 GregOrigin. MIT Licensed - see LICENSE for details.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
+// Updated for the forked RollbackTick signature; added coverage for the replay-input
+// and snapshot-velocity fixes; PeerDisconnect now lets the listening peer read the
+// join before asserting on it.
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -73,7 +79,7 @@ bool FRollbackStateSaveRestoreTest::RunTest(const FString& Parameters)
     FRollbackInput Input;
     Input.Axes = FVector(1.f, 0.f, 0.f);
     Pawn->StateComp->CurrentLocalInput = Input;
-    Pawn->StateComp->RollbackTick(1.0f / 60.0f, 0);
+    Pawn->StateComp->RollbackTick(1.0f / 60.0f, 0, /*bIsReplay=*/false);
     Pawn->StateComp->SaveRollbackState(0);
 
     const FVector SavedLocation = Pawn->GetActorLocation();
@@ -86,6 +92,70 @@ bool FRollbackStateSaveRestoreTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Transform restored from rollback state"), Pawn->GetActorLocation().Equals(SavedLocation, KINDA_SMALL_NUMBER));
     TestTrue(TEXT("SaveGame velocity restored from rollback state"), Pawn->SimulatedVelocity.Equals(SavedVelocity, KINDA_SMALL_NUMBER));
     TestTrue(TEXT("State component tracked at least one SaveGame property"), Pawn->StateComp->GetTrackedPropertyCount() > 0);
+    return true;
+}
+
+// FORK: guards the fix for replay reading live input. A replayed frame with no
+// recorded input must repeat the last input it knew about, never whatever the local
+// controller is doing at the moment of the replay.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackReplayIgnoresLiveInputTest, "RollbackCore.Rollback.ReplayIgnoresLiveInput", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackReplayIgnoresLiveInputTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+
+    ARollbackDemoPawn* Pawn = RollbackCore::Tests::SpawnDemoPawn(World, FVector::ZeroVector);
+    if (!Pawn || !Pawn->StateComp)
+    {
+        return false;
+    }
+
+    FRollbackInput HistoricalInput;
+    HistoricalInput.Axes = FVector(1.f, 0.f, 0.f);
+    Pawn->StateComp->CurrentLocalInput = HistoricalInput;
+    Pawn->StateComp->RollbackTick(1.0f / 60.0f, 0, /*bIsReplay=*/false);
+
+    // The player has since moved the stick. Frame 1 was never simulated, so it has no
+    // recorded input - but replaying it must not see this.
+    FRollbackInput PresentDayInput;
+    PresentDayInput.Axes = FVector(0.f, -1.f, 0.f);
+    Pawn->StateComp->CurrentLocalInput = PresentDayInput;
+    Pawn->StateComp->RollbackTick(1.0f / 60.0f, 1, /*bIsReplay=*/true);
+
+    TestTrue(TEXT("Replayed frame repeated the last known input"), Pawn->StateComp->GetInputForFrame(1) == HistoricalInput);
+    TestTrue(TEXT("Replayed frame did not sample live input"), Pawn->StateComp->GetInputForFrame(1) != PresentDayInput);
+    return true;
+}
+
+// FORK: input has to survive a float-width round trip unchanged, or every remote
+// frame reads as a correction.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackInputQuantizationTest, "RollbackCore.Input.Quantization", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackInputQuantizationTest::RunTest(const FString& Parameters)
+{
+    FRollbackInput Input;
+    Input.Axes = FVector(0.7071067811865476, -0.3333333333333333, 0.0);
+    Input.Quantize();
+
+    // Same narrowing the wire performs: quantized axes out as int16, back in as axes.
+    const FIntVector Sent = Input.GetQuantizedAxes();
+    FRollbackInput RoundTripped;
+    RoundTripped.Buttons = Input.Buttons;
+    RoundTripped.SetQuantizedAxes(FIntVector(
+        static_cast<int16>(Sent.X),
+        static_cast<int16>(Sent.Y),
+        static_cast<int16>(Sent.Z)));
+
+    TestTrue(TEXT("Quantized input survives the int16 wire round trip"), RoundTripped == Input);
+    TestTrue(TEXT("Quantized axes are bit-identical after the round trip"), RoundTripped.Axes == Input.Axes);
+
+    // The old float wire format could not carry a double axis unchanged; a quantized
+    // one is exact in float, which is what stops the false rollbacks.
+    TestTrue(TEXT("Quantized axis is exact in float"), static_cast<double>(static_cast<float>(Input.Axes.X)) == Input.Axes.X);
+
+    RoundTripped.Quantize();
+    TestTrue(TEXT("Quantize is idempotent"), RoundTripped == Input);
     return true;
 }
 
@@ -122,6 +192,56 @@ bool FRollbackLateInputCorrectionTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Last rollback frame recorded"), Manager->LastRollbackFrame, 4);
     TestTrue(TEXT("Late input changed the resimulated location"), !Pawn->GetActorLocation().Equals(PredictedLocation, KINDA_SMALL_NUMBER));
     TestTrue(TEXT("Corrected input is stored"), Pawn->StateComp->GetInputForFrame(4) == LateInput);
+    return true;
+}
+
+// FORK: guards the frame convention between SimulateFrame and RollbackToFrame. The
+// snapshot stored under frame F has to be the state F's input is applied to, so
+// that rolling back to F replays F exactly once. With nothing changed, a rollback
+// must therefore put everything back exactly where it was - and the desync check,
+// which compares each replayed frame against the original run, must see nothing.
+//
+// LateInputCorrection above cannot catch a frame being stepped twice: it only asks
+// whether the location changed, and its pawn stands still on every other frame.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackUnchangedInputReplaysExactlyTest, "RollbackCore.Rollback.UnchangedInputReplaysExactly", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackUnchangedInputReplaysExactlyTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+
+    URollbackManager* Manager = World->GetSubsystem<URollbackManager>();
+    ARollbackDemoPawn* Pawn = RollbackCore::Tests::SpawnDemoPawn(World, FVector::ZeroVector);
+    TestNotNull(TEXT("Rollback manager exists"), Manager);
+    TestNotNull(TEXT("Demo pawn spawned"), Pawn);
+    if (!Manager || !Pawn || !Pawn->StateComp)
+    {
+        return false;
+    }
+
+    // Moving on every frame: a frame stepped twice while standing still is invisible.
+    for (int32 Frame = 0; Frame < 12; ++Frame)
+    {
+        FRollbackInput Input;
+        Input.Axes = FVector(1.f, 0.f, 0.f);
+        Pawn->StateComp->CurrentLocalInput = Input;
+        Manager->AdvanceFrame();
+    }
+
+    const FVector LiveLocation = Pawn->GetActorLocation();
+
+    // EarliestMismatchFrame = CurrentFrame: no input changed, so every replayed
+    // frame is held to the original run's checksum.
+    Manager->RollbackToFrame(4, Manager->CurrentFrame);
+    TestTrue(FString::Printf(TEXT("Replaying unchanged input lands where the live run did (live %s, replayed %s)"),
+        *LiveLocation.ToString(), *Pawn->GetActorLocation().ToString()), Pawn->GetActorLocation() == LiveLocation);
+    TestEqual(TEXT("Replaying unchanged input reports no desync"), Manager->DesyncCount, 0);
+
+    // Frame 0 is the edge case: there is no earlier frame to borrow a snapshot from.
+    Manager->RollbackToFrame(0, Manager->CurrentFrame);
+    TestTrue(FString::Printf(TEXT("Rolling back to frame 0 lands where the live run did (live %s, replayed %s)"),
+        *LiveLocation.ToString(), *Pawn->GetActorLocation().ToString()), Pawn->GetActorLocation() == LiveLocation);
+    TestEqual(TEXT("Rolling back to frame 0 reports no desync"), Manager->DesyncCount, 0);
     return true;
 }
 
@@ -394,6 +514,12 @@ bool FRollbackMultiPeerConnectTest::RunTest(const FString& Parameters)
     return true;
 }
 
+// FORK: the join is asynchronous on the listening side. ConnectToPeer registers A
+// on B's side at once and sends A a reliable Hello, but A only learns about B when
+// it reads that Hello off its own socket (ProcessIncomingPayload accepts the first
+// unknown sender). Upstream asserted right after ConnectToPeer without ever letting
+// A pump its socket, so the test failed on every run - and its timeout half passed
+// vacuously, because A never had a peer to lose.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackPeerDisconnectTest, "RollbackCore.Network.PeerDisconnect", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FRollbackPeerDisconnectTest::RunTest(const FString& Parameters)
@@ -429,7 +555,19 @@ bool FRollbackPeerDisconnectTest::RunTest(const FString& Parameters)
     Error.Reset();
     TestTrue(TEXT("B connects to A"), NetB->ConnectToPeer(1, TEXT("127.0.0.1"), BasePort, Error));
 
-    TestTrue(TEXT("A is connected after B joins"), NetA->IsConnectedToPeer());
+    // Same pumping as UdpLoopbackSmoke: give A the chance to read B's Hello.
+    for (int32 Attempt = 0; Attempt < 30 && !NetA->IsConnectedToPeer(); ++Attempt)
+    {
+        FPlatformProcess::Sleep(0.01f);
+        NetA->FlushTransport();
+        NetB->FlushTransport();
+    }
+
+    // Everything below only means something if A actually had B to lose.
+    if (!TestTrue(TEXT("A is connected after B joins"), NetA->IsConnectedToPeer()))
+    {
+        return false;
+    }
 
     NetB->StopTransport();
 

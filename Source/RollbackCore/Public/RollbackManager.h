@@ -1,4 +1,9 @@
 // Copyright (c) 2026 GregOrigin. All Rights Reserved.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
+// Entity order, checksums, the fixed-step loop and debug drawing all differ from
+// upstream; see the "FORK:" notes here and in RollbackManager.cpp.
 
 #pragma once
 
@@ -66,6 +71,22 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Rollback")
     void RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame = -1);
 
+    /**
+     * FORK: re-sorts the simulation order. Call it if an entity's
+     * GetRollbackEntityId() changes after it registered (e.g. player slots assigned
+     * once the match starts).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Rollback")
+    void RefreshEntityOrder();
+
+    /**
+     * FORK: true while past frames are being re-simulated. Anything with a
+     * side effect outside the simulation - VFX, audio, UI, debug drawing, telemetry -
+     * must check this and do nothing, or it fires again on every correction.
+     */
+    UFUNCTION(BlueprintPure, Category = "Rollback")
+    bool IsReplayingRollback() const { return bIsReplayingRollback; }
+
     UFUNCTION(BlueprintCallable, Category = "Rollback|Debug")
     void DrawDebugState(int32 Frame);
 
@@ -93,8 +114,21 @@ public:
     UPROPERTY(BlueprintReadOnly, Category = "Rollback")
     int32 CurrentFrame;
 
+    /**
+     * FORK: defaults OFF. Debug drawing is per-entity work inside the simulation
+     * loop, which a rollback runs once per replayed frame; it is not something a
+     * competitive build should pay for unless it is asked for.
+     */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Debug")
-    bool bEnableVisualDebugging = true;
+    bool bEnableVisualDebugging = false;
+
+    /**
+     * FORK: hard cap on fixed steps consumed per engine tick - see Tick().
+     * At 60Hz, 4 steps lets the sim absorb a ~66ms hitch before it gives up on the
+     * backlog rather than trying to catch up all at once.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback", meta = (ClampMin = "1", ClampMax = "60"))
+    int32 MaxSimulationStepsPerTick = 4;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Debug", meta = (ClampMin = "0"))
     int32 DebugLiveFrameLag = 5;
@@ -135,13 +169,19 @@ public:
 private:
     void SimulateFrame(int32 Frame);
 
+    /** FORK: puts RegisteredEntities into a peer-independent order. */
+    void SortRegisteredEntities();
+
+    /** FORK: kept in GetRollbackEntityId() order, never in registration order. */
     UPROPERTY()
     TArray<TScriptInterface<IRollbackEntity>> RegisteredEntities;
-    
+
     FTSTicker::FDelegateHandle TickHandle;
     bool TickFunction(float DeltaTime);
-    
-    float Accumulator = 0.0f;
+
+    // FORK: double. A float accumulator loses low bits against the fixed step and
+    // drifts measurably over a match.
+    double Accumulator = 0.0;
     float FixedTimeStep = 1.0f / 60.0f;
     bool bIsReplayingRollback = false;
 };

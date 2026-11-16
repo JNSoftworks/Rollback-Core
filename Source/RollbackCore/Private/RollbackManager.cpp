@@ -1,4 +1,9 @@
 // Copyright (c) 2026 GregOrigin. All Rights Reserved.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
+// Deterministic entity ordering, transform-aware checksums, a clamped fixed-step
+// loop and replay-safe debug drawing; see the "FORK:" notes below.
 
 #include "RollbackManager.h"
 #include "Algo/Sort.h"
@@ -6,6 +11,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Misc/Crc.h"
+#include "RollbackCore.h"
 #include "RollbackCoreSettings.h"
 #include "RollbackDemoEnvironment.h"
 #include "RollbackNetSubsystem.h"
@@ -41,11 +47,34 @@ bool URollbackManager::TickFunction(float DeltaTime)
 
 void URollbackManager::Tick(float DeltaTime)
 {
-    Accumulator += DeltaTime;
-    while (Accumulator >= FixedTimeStep)
+    Accumulator += static_cast<double>(DeltaTime);
+
+    // FORK: the number of fixed steps per engine tick is clamped. The old unbounded
+    // while() turned a single hitch (level stream, alt-tab, a breakpoint) into a
+    // burst of dozens of simulated frames, which costs more time than the hitch did
+    // and so feeds the next hitch - the classic spiral of death, and in a rollback
+    // build every one of those frames can also drag a resim behind it.
+    const int32 MaxSteps = FMath::Max(1, MaxSimulationStepsPerTick);
+    int32 StepsThisTick = 0;
+    const double FixedStep = static_cast<double>(FixedTimeStep);
+
+    while (Accumulator >= FixedStep && StepsThisTick < MaxSteps)
     {
         AdvanceFrame();
-        Accumulator -= FixedTimeStep;
+        Accumulator -= FixedStep;
+        ++StepsThisTick;
+    }
+
+    if (Accumulator >= FixedStep)
+    {
+        // FORK: the backlog we refused to simulate is DROPPED, keeping only the
+        // sub-step remainder so the phase within the step is preserved. Carrying it
+        // forward guarantees the spiral; dropping it means a hitched peer's frame
+        // counter falls behind the other peer's. That is the right trade because a
+        // local wall clock cannot keep two machines on the same frame number anyway -
+        // frame alignment has to come from the transport (frame-advantage stalls) or
+        // from the game driving AdvanceFrame() itself.
+        Accumulator = FMath::Fmod(Accumulator, FixedStep);
     }
 }
 
@@ -53,7 +82,35 @@ void URollbackManager::RegisterEntity(TScriptInterface<IRollbackEntity> Entity)
 {
     if (!RegisteredEntities.Contains(Entity))
     {
+        // FORK: the ordering contract is checked once, here, rather than on every
+        // re-sort - a mis-set id is a setup mistake and should be reported once.
+        if (const IRollbackEntity* NewEntity = Entity.GetInterface())
+        {
+            const int32 NewEntityId = NewEntity->GetRollbackEntityId();
+            if (NewEntityId == INDEX_NONE)
+            {
+                UE_LOG(LogRollbackCore, Warning,
+                    TEXT("Rollback entity '%s' registered without a RollbackEntityId. Simulation order falls back to object name, which is not guaranteed to match other peers."),
+                    *GetNameSafe(Entity.GetObject()));
+            }
+            else
+            {
+                for (const TScriptInterface<IRollbackEntity>& Existing : RegisteredEntities)
+                {
+                    const IRollbackEntity* ExistingEntity = Existing.GetInterface();
+                    if (ExistingEntity && ExistingEntity->GetRollbackEntityId() == NewEntityId)
+                    {
+                        UE_LOG(LogRollbackCore, Warning,
+                            TEXT("Rollback entity '%s' registered with RollbackEntityId %d, already used by '%s'. Ids must be unique or simulation order is ambiguous."),
+                            *GetNameSafe(Entity.GetObject()), NewEntityId, *GetNameSafe(Existing.GetObject()));
+                        break;
+                    }
+                }
+            }
+        }
+
         RegisteredEntities.Add(Entity);
+        SortRegisteredEntities();
     }
 
     if (UWorld* World = GetWorld())
@@ -68,6 +125,7 @@ void URollbackManager::RegisterEntity(TScriptInterface<IRollbackEntity> Entity)
 void URollbackManager::UnregisterEntity(TScriptInterface<IRollbackEntity> Entity)
 {
     RegisteredEntities.Remove(Entity);
+    SortRegisteredEntities();
 
     if (UWorld* World = GetWorld())
     {
@@ -76,6 +134,45 @@ void URollbackManager::UnregisterEntity(TScriptInterface<IRollbackEntity> Entity
             Net->SetEntityCount(RegisteredEntities.Num());
         }
     }
+}
+
+void URollbackManager::RefreshEntityOrder()
+{
+    SortRegisteredEntities();
+}
+
+void URollbackManager::SortRegisteredEntities()
+{
+    // FORK: RegisteredEntities used to sit in registration order, i.e. BeginPlay /
+    // spawn order, and that array decides both tick order and save order. Nothing
+    // guarantees two peers spawn actors in the same order, so the same match could
+    // tick the two fighters in opposite orders on the two machines; the first time
+    // one entity reads another's state within a frame, they diverge. Order by a
+    // stable id supplied by the game instead.
+    Algo::Sort(RegisteredEntities, [](const TScriptInterface<IRollbackEntity>& A, const TScriptInterface<IRollbackEntity>& B)
+    {
+        const IRollbackEntity* EntityA = A.GetInterface();
+        const IRollbackEntity* EntityB = B.GetInterface();
+        if (!EntityA || !EntityB)
+        {
+            return EntityA != nullptr;
+        }
+
+        const int32 IdA = EntityA->GetRollbackEntityId();
+        const int32 IdB = EntityB->GetRollbackEntityId();
+        if (IdA != IdB)
+        {
+            // Unassigned ids sort last so they cannot shuffle entities that do have one.
+            if (IdA == INDEX_NONE) { return false; }
+            if (IdB == INDEX_NONE) { return true; }
+            return IdA < IdB;
+        }
+
+        // Tie-break by name so the order is at least reproducible within this
+        // process. It is NOT reproducible across peers - RegisterEntity warns when an
+        // entity relies on this path.
+        return GetNameSafe(A.GetObject()) < GetNameSafe(B.GetObject());
+    });
 }
 
 void URollbackManager::AdvanceFrame()
@@ -102,14 +199,26 @@ void URollbackManager::AdvanceFrame()
 
 void URollbackManager::SimulateFrame(int32 Frame)
 {
-    for (auto& Entity : RegisteredEntities)
-    {
-        if (Entity)
-        {
-            Entity->RollbackTick(FixedTimeStep, Frame);
-        }
-    }
-    
+    // Both loops walk RegisteredEntities, which SortRegisteredEntities() keeps in a
+    // peer-independent order - see there for why that matters.
+
+    // FORK: snapshot BEFORE simulating. The state stored under Frame is the state
+    // Frame's input gets applied to (the end of Frame - 1), which is exactly what
+    // RollbackToFrame(Frame) has to restore before it replays Frame.
+    //
+    // Upstream ticked first and saved after, so the snapshot under Frame was the
+    // END of Frame - while RollbackToFrame(Frame) still loaded it and replayed from
+    // Frame. Every rollback simulated its first frame twice: a fighter moved one
+    // extra step per correction, a late input for Frame was applied on top of the
+    // state its wrong guess had already produced, and the desync check flagged
+    // every replayed frame of a rollback that changed nothing.
+    //
+    // Saving first also means a frame can always be rolled back to, frame 0
+    // included, without inventing a snapshot for "frame -1".
+    //
+    // Every entity saves before ANY entity ticks: one entity's tick may write
+    // another's state (a combat resolver applying hits to fighters), and a snapshot
+    // taken after that would already contain part of the frame.
     for (auto& Entity : RegisteredEntities)
     {
         if (Entity)
@@ -121,10 +230,24 @@ void URollbackManager::SimulateFrame(int32 Frame)
             }
         }
     }
-    
-    if (bEnableVisualDebugging)
+
+    for (auto& Entity : RegisteredEntities)
     {
-        DrawDebugState(Frame - 5);
+        if (Entity)
+        {
+            Entity->RollbackTick(FixedTimeStep, Frame, bIsReplayingRollback);
+        }
+    }
+
+    // FORK: never draw while replaying. A rollback runs this function once per
+    // replayed frame, so the debug boxes for frames already drawn were re-emitted on
+    // every correction (the deeper the rollback, the more duplicates), and the
+    // drawing itself was charged to the resim loop that has to finish inside one
+    // frame. Debug output belongs to the live frame only. The lag now follows
+    // DebugLiveFrameLag instead of a hardcoded 5.
+    if (bEnableVisualDebugging && !bIsReplayingRollback)
+    {
+        DrawDebugState(Frame - DebugLiveFrameLag);
     }
 }
 
@@ -146,10 +269,10 @@ void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
         {
             if (const FRollbackFrameState* State = StateComp->StateBuffer.Find(CFrame))
             {
-                int32 Checksum = State->ActorData.Num() > 0
-                    ? static_cast<int32>(FCrc::MemCrc32(State->ActorData.GetData(), State->ActorData.Num()))
-                    : 0;
-                EntityChecksums.Add(CFrame, Checksum);
+                // FORK: ComputeChecksum() covers location/rotation/velocity too. The
+                // old hash ignored the transform entirely, so the one divergence this
+                // comparison exists to catch could not be seen.
+                EntityChecksums.Add(CFrame, static_cast<int32>(State->ComputeChecksum()));
             }
         }
     }
@@ -161,6 +284,9 @@ void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
     LastRollbackRestoredStates = 0;
     LastRollbackSavedStates = 0;
 
+    // FORK: the snapshot under Frame is the state at the START of Frame (see
+    // SimulateFrame), so restoring it and replaying from Frame re-simulates Frame
+    // exactly once - with whatever corrected input now sits in the buffer for it.
     for (auto& Entity : RegisteredEntities)
     {
         if (Entity)
@@ -169,12 +295,16 @@ void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
             LastRollbackRestoredStates++;
         }
     }
-    
+
     bIsReplayingRollback = true;
     for (int32 SimFrame = Frame; SimFrame < CurrentFrame; ++SimFrame)
     {
         SimulateFrame(SimFrame);
 
+        // The snapshot re-saved for SimFrame depends only on inputs BEFORE SimFrame,
+        // so every frame up to and including EarliestMismatchFrame must reproduce
+        // the original run. Stopping strictly before it stays conservative by one
+        // frame; it can never flag a frame whose input really changed.
         if (EarliestMismatchFrame < 0 || SimFrame < EarliestMismatchFrame)
         {
             for (auto& Entity : RegisteredEntities)
@@ -191,9 +321,7 @@ void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
 
                 if (const FRollbackFrameState* State = StateComp->StateBuffer.Find(SimFrame))
                 {
-                    int32 PostChecksum = State->ActorData.Num() > 0
-                        ? static_cast<int32>(FCrc::MemCrc32(State->ActorData.GetData(), State->ActorData.Num()))
-                        : 0;
+                    const int32 PostChecksum = static_cast<int32>(State->ComputeChecksum());
                     if (PostChecksum != *PreChecksum)
                     {
                         DesyncCount++;
@@ -273,9 +401,9 @@ TArray<FRollbackDebugFrameRecord> URollbackManager::GetDebugFrameRecords(int32 F
             Record.Rotation = State->Rotation.Rotator();
             Record.Velocity = State->Velocity;
             Record.SavedByteCount = State->ActorData.Num();
-            Record.SavedChecksum = State->ActorData.Num() > 0
-                ? static_cast<int32>(FCrc::MemCrc32(State->ActorData.GetData(), State->ActorData.Num()))
-                : 0;
+            // FORK: same transform-aware checksum the desync check uses, so the debug
+            // panel and the detector can never disagree about a frame.
+            Record.SavedChecksum = static_cast<int32>(State->ComputeChecksum());
         }
 
         Records.Add(MoveTemp(Record));

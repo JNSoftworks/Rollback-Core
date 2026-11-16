@@ -1,4 +1,8 @@
 // Copyright (c) 2026 GregOrigin. All Rights Reserved.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
+// Call sites updated for the forked DeterministicMove signature.
 
 #include "RollbackDemoPawn.h"
 #include "Components/InputComponent.h"
@@ -97,7 +101,7 @@ void ARollbackDemoPawn::SetColor(FLinearColor Color)
 
 void ARollbackDemoPawn::HandleRollbackTick(float DeltaTime, int32 Frame, FRollbackInput Input)
 {
-    MoveComp->DeterministicMove(Input.Axes);
+    MoveComp->DeterministicMove(Input.Axes, DeltaTime);
     SimulatedVelocity = Input.Axes; // Tracked via SaveGame property flag
 }
 

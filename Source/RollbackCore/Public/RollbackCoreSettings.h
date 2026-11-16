@@ -1,4 +1,7 @@
 // Copyright (c) 2026 GregOrigin. All Rights Reserved.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
 
 #pragma once
 
@@ -49,10 +52,12 @@ public:
         meta = (ClampMin = "1.0", ClampMax = "120.0", DisplayName = "Peer Timeout (seconds)"))
     float DefaultPeerTimeoutSeconds = 10.0f;
 
+    // FORK: defaults to false. Debug drawing is per-entity work inside the simulation
+    // loop; a competitive build should opt in, not opt out.
     UPROPERTY(EditAnywhere, Config, Category = "Debug",
         meta = (DisplayName = "Enable Visual Debugging by Default",
-                ToolTip = "When true, URollbackManager renders correction trails, ghost states, and rollback markers in the editor."))
-    bool bEnableVisualDebuggingByDefault = true;
+                ToolTip = "When true, URollbackManager renders correction trails, ghost states, and rollback markers in the editor. Never drawn while a rollback is replaying."))
+    bool bEnableVisualDebuggingByDefault = false;
 
     UPROPERTY(EditAnywhere, Config, Category = "Debug",
         meta = (ClampMin = "0", ClampMax = "60", DisplayName = "Debug Live Frame Lag",

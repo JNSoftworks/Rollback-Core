@@ -1,4 +1,9 @@
 // Copyright (c) 2026 GregOrigin. All Rights Reserved.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
+// Quantized wire format (packet version 2) and a seeded packet-loss simulator; see
+// the "FORK:" notes below.
 
 #include "RollbackNetSubsystem.h"
 #include "RollbackStateComponent.h"
@@ -14,7 +19,11 @@
 namespace RollbackNet
 {
     static constexpr uint32 PacketMagic = 0x52424350; // RBCP
-    static constexpr uint8 PacketVersion = 1;
+
+    // FORK: bumped 1 -> 2. Input axes now travel as quantized int16 instead of float,
+    // so a peer running the old format must be rejected by the version check rather
+    // than silently misreading the payload.
+    static constexpr uint8 PacketVersion = 2;
 
     enum class EWirePacketType : uint8
     {
@@ -59,6 +68,9 @@ bool URollbackNetSubsystem::StartUdpPeer(const FRollbackTransportConfig& InConfi
     PerfBytesReceivedLastWindow = 0;
     PerfLastBandwidthTime = FPlatformTime::Seconds();
     PerfRollbackFrameTimestamps.Reset();
+
+    // FORK: re-seed per session so a run is reproducible from its config alone.
+    PacketSimulationStream.Initialize(Config.PacketSimulationSeed);
 
     const FName RequestedSubsystem = Config.SocketSubsystemName.IsNone() ? PLATFORM_SOCKETSUBSYSTEM : Config.SocketSubsystemName;
     SocketSubsystem = ISocketSubsystem::Get(RequestedSubsystem);
@@ -214,6 +226,10 @@ bool URollbackNetSubsystem::SendInputFrame(int32 PlayerId, int32 Frame, FRollbac
     {
         return false;
     }
+
+    // FORK: quantize before the input is recorded or sent, so the history we resend
+    // for redundancy is byte-identical to what the local simulation consumed.
+    Input.Quantize();
 
     LocalInputHistory.Add(Frame, Input);
     LocalInputHistory.Remove(Frame - FMath::Max(Config.InputRedundancyFrames + 120, 180));
@@ -434,7 +450,9 @@ void URollbackNetSubsystem::PumpSocket(double NowSeconds)
         Stats.BytesReceived += BytesRead;
         PerfBytesReceivedLastWindow += BytesRead;
 
-        if (Config.bEnablePacketLossSimulation && FMath::FRandRange(0.0f, 100.0f) < Config.SimulatedIncomingPacketLossPercent)
+        // FORK: seeded stream, not the global RNG - the drop pattern has to repeat
+        // for a netcode repro to mean anything.
+        if (Config.bEnablePacketLossSimulation && PacketSimulationStream.FRandRange(0.0f, 100.0f) < Config.SimulatedIncomingPacketLossPercent)
         {
             Stats.PacketsDroppedBySimulation++;
             continue;
@@ -443,7 +461,7 @@ void URollbackNetSubsystem::PumpSocket(double NowSeconds)
         const int32 MaxLatencyMs = FMath::Max(Config.SimulatedMinLatencyMs, Config.SimulatedMaxLatencyMs);
         if (Config.bEnablePacketLossSimulation && MaxLatencyMs > 0)
         {
-            const int32 DelayMs = FMath::RandRange(FMath::Min(Config.SimulatedMinLatencyMs, MaxLatencyMs), MaxLatencyMs);
+            const int32 DelayMs = PacketSimulationStream.RandRange(FMath::Min(Config.SimulatedMinLatencyMs, MaxLatencyMs), MaxLatencyMs);
             FDelayedPacket Delayed;
             Delayed.Payload = MoveTemp(Payload);
             Delayed.Endpoint = Sender->Clone();
@@ -528,10 +546,15 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
     {
         for (int32 Index = 0; Index < InputCount; ++Index)
         {
+            // FORK: axes arrive as the quantized integers the sender simulated, so
+            // the receiver reconstructs exactly the sender's value. The old format
+            // carried floats that were widened back into a double FVector, so the
+            // two peers simulated different numbers and every comparison against a
+            // locally produced input reported a false mismatch.
             FNetworkInputFrame InputFrame;
-            float AxisX = 0.0f;
-            float AxisY = 0.0f;
-            float AxisZ = 0.0f;
+            int16 AxisX = 0;
+            int16 AxisY = 0;
+            int16 AxisZ = 0;
             Reader << InputFrame.PlayerId;
             Reader << InputFrame.Frame;
             Reader << InputFrame.Input.Buttons;
@@ -544,7 +567,7 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
                 return;
             }
 
-            InputFrame.Input.Axes = FVector(AxisX, AxisY, AxisZ);
+            InputFrame.Input.SetQuantizedAxes(FIntVector(AxisX, AxisY, AxisZ));
 
             if (Peer->PlayerId < 0 && InputFrame.PlayerId >= 0)
             {
@@ -700,9 +723,14 @@ bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, cons
         int32 PId = InputFrame.PlayerId;
         int32 Frame = InputFrame.Frame;
         int32 Buttons = InputFrame.Input.Buttons;
-        float AxisX = InputFrame.Input.Axes.X;
-        float AxisY = InputFrame.Input.Axes.Y;
-        float AxisZ = InputFrame.Input.Axes.Z;
+
+        // FORK: send the quantized integer, not a narrowed float. See
+        // ProcessIncomingPayload and FRollbackInput for why the float round trip was
+        // a correctness bug and not just a precision one.
+        const FIntVector QuantizedAxes = InputFrame.Input.GetQuantizedAxes();
+        int16 AxisX = static_cast<int16>(QuantizedAxes.X);
+        int16 AxisY = static_cast<int16>(QuantizedAxes.Y);
+        int16 AxisZ = static_cast<int16>(QuantizedAxes.Z);
 
         Writer << PId;
         Writer << Frame;
@@ -742,7 +770,8 @@ bool URollbackNetSubsystem::SendRawPacket(const TArray<uint8>& Payload, TSharedR
         return false;
     }
 
-    if (bApplySimulation && Config.bEnablePacketLossSimulation && FMath::FRandRange(0.0f, 100.0f) < Config.SimulatedOutgoingPacketLossPercent)
+    // FORK: seeded stream - see PumpSocket.
+    if (bApplySimulation && Config.bEnablePacketLossSimulation && PacketSimulationStream.FRandRange(0.0f, 100.0f) < Config.SimulatedOutgoingPacketLossPercent)
     {
         Stats.PacketsDroppedBySimulation++;
         return true;
@@ -751,7 +780,7 @@ bool URollbackNetSubsystem::SendRawPacket(const TArray<uint8>& Payload, TSharedR
     const int32 MaxLatencyMs = FMath::Max(Config.SimulatedMinLatencyMs, Config.SimulatedMaxLatencyMs);
     if (bApplySimulation && Config.bEnablePacketLossSimulation && MaxLatencyMs > 0)
     {
-        const int32 DelayMs = FMath::RandRange(FMath::Min(Config.SimulatedMinLatencyMs, MaxLatencyMs), MaxLatencyMs);
+        const int32 DelayMs = PacketSimulationStream.RandRange(FMath::Min(Config.SimulatedMinLatencyMs, MaxLatencyMs), MaxLatencyMs);
         FDelayedPacket Delayed;
         Delayed.Payload = Payload;
         Delayed.Endpoint = Destination->Clone();
@@ -821,8 +850,15 @@ void URollbackNetSubsystem::RemoveAckedPackets(FRemotePeer& Peer, uint32 AckSequ
     Stats.LastRoundTripMs = MaxRtt;
 }
 
-void URollbackNetSubsystem::CacheRemoteInput(int32 PlayerId, int32 Frame, const FRollbackInput& Input)
+void URollbackNetSubsystem::CacheRemoteInput(int32 PlayerId, int32 Frame, const FRollbackInput& InInput)
 {
+    // FORK: single quantization point for everything entering the remote buffer.
+    // Wire values are already on the grid, so this only matters for inputs pushed in
+    // by hand through BufferRemoteInputForRollback - which must not be able to store
+    // a value the wire could never have carried.
+    FRollbackInput Input = InInput;
+    Input.Quantize();
+
     TMap<int32, FRollbackInput>& PlayerInputs = RemoteInputBuffer.FindOrAdd(PlayerId);
     const FRollbackInput* ExistingInput = PlayerInputs.Find(Frame);
     if (!ExistingInput || *ExistingInput != Input)
@@ -961,7 +997,8 @@ void URollbackNetSubsystem::UpdatePerformanceStats(double NowSeconds)
     PerfStats.RollbacksInLastSecond = CountThisSecond;
 
     PerfStats.ConnectedPeerCount = Peers.Num();
-    PerfStats.DesyncCount = PerfStats.DesyncCount;
+    // FORK: removed "PerfStats.DesyncCount = PerfStats.DesyncCount;". DesyncCount is
+    // owned by RecordDesync(); the self-assignment did nothing but suggest otherwise.
 }
 
 void URollbackNetSubsystem::RecordSimulationTime(float Ms)

@@ -1,9 +1,15 @@
 // Copyright (c) 2026 GregOrigin. MIT Licensed - see LICENSE for details.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
+// Wire format carries quantized integer axes (packet version 2) and the packet-loss
+// simulator is seeded; see the "FORK:" notes in RollbackNetSubsystem.cpp.
 
 #pragma once
 
 #include "CoreMinimal.h"
 #include "Containers/Ticker.h"
+#include "Math/RandomStream.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "RollbackNetTypes.h"
 #include "RollbackNetSubsystem.generated.h"
@@ -176,6 +182,13 @@ private:
     FSocket* Socket = nullptr;
     ISocketSubsystem* SocketSubsystem = nullptr;
     TArray<FRemotePeer> Peers;
+
+    /**
+     * FORK: dedicated seeded stream for the loss/latency simulator, so a repro of a
+     * netcode bug drops the same packets every run. Never used for anything the
+     * simulation depends on.
+     */
+    FRandomStream PacketSimulationStream;
 
     TMap<int32, TMap<int32, FRollbackInput>> RemoteInputBuffer;
     TMap<int32, FRollbackInput> LocalInputHistory;

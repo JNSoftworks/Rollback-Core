@@ -1,4 +1,7 @@
 // Copyright (c) 2026 GregOrigin. All Rights Reserved.
+//
+// JN Softworks fork - not upstream RollbackCore.
+// Fork changes Copyright (c) 2026 JN Softworks (MIT, see LICENSE).
 
 #pragma once
 
@@ -67,6 +70,15 @@ struct FRollbackTransportConfig
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Network|Packet Loss", meta = (ClampMin = "0", ClampMax = "2000"))
     int32 SimulatedMaxLatencyMs = 0;
+
+    /**
+     * FORK: seed for the loss/latency simulator. It used to draw from the global
+     * unseeded RNG, so a rollback bug that only showed up under a particular drop
+     * pattern could not be reproduced twice. With a fixed seed the same run drops the
+     * same packets; change the seed to explore a different pattern.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Network|Packet Loss")
+    int32 PacketSimulationSeed = 0x52424350;
 };
 
 USTRUCT(BlueprintType)
