@@ -6,6 +6,7 @@
 // the "FORK:" notes below.
 
 #include "RollbackNetSubsystem.h"
+#include "RollbackCore.h"
 #include "RollbackStateComponent.h"
 
 #include "AddressInfoTypes.h"
@@ -58,6 +59,7 @@ bool URollbackNetSubsystem::StartUdpPeer(const FRollbackTransportConfig& InConfi
     Peers.Reset();
     RemoteInputBuffer.Reset();
     LocalInputHistory.Reset();
+    RemotePlayerOwners.Reset();
     DelayedIncomingPackets.Reset();
     DelayedOutgoingPackets.Reset();
     PerfSimulationTimes.Reset();
@@ -231,13 +233,17 @@ bool URollbackNetSubsystem::SendInputFrame(int32 PlayerId, int32 Frame, FRollbac
     // for redundancy is byte-identical to what the local simulation consumed.
     Input.Quantize();
 
-    LocalInputHistory.Add(Frame, Input);
-    LocalInputHistory.Remove(Frame - FMath::Max(Config.InputRedundancyFrames + 120, 180));
+    // FORK: history and pruning are per player. The redundant frames below are read
+    // from the history of THIS player only, so a packet about player A never carries
+    // player B's inputs.
+    TMap<int32, FRollbackInput>& PlayerHistory = LocalInputHistory.FindOrAdd(PlayerId);
+    PlayerHistory.Add(Frame, Input);
+    PlayerHistory.Remove(Frame - FMath::Max(Config.InputRedundancyFrames + 120, 180));
 
     TArray<FNetworkInputFrame> Frames;
     for (int32 HistoryFrame = Frame - Config.InputRedundancyFrames; HistoryFrame <= Frame; ++HistoryFrame)
     {
-        if (const FRollbackInput* FoundInput = LocalInputHistory.Find(HistoryFrame))
+        if (const FRollbackInput* FoundInput = PlayerHistory.Find(HistoryFrame))
         {
             FNetworkInputFrame FrameInput;
             FrameInput.PlayerId = PlayerId;
@@ -544,6 +550,7 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
 
     if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::Input))
     {
+        bool bRejectedForeignPlayer = false;
         for (int32 Index = 0; Index < InputCount; ++Index)
         {
             // FORK: axes arrive as the quantized integers the sender simulated, so
@@ -569,12 +576,32 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
 
             InputFrame.Input.SetQuantizedAxes(FIntVector(AxisX, AxisY, AxisZ));
 
+            // FORK: the entry is fully read first (the stream has to advance), then
+            // dropped if this peer has no right to that player id.
+            if (!ClaimRemotePlayerForPeer(*Peer, InputFrame.PlayerId))
+            {
+                bRejectedForeignPlayer = true;
+                continue;
+            }
+
             if (Peer->PlayerId < 0 && InputFrame.PlayerId >= 0)
             {
                 Peer->PlayerId = InputFrame.PlayerId;
             }
 
             CacheRemoteInput(InputFrame.PlayerId, InputFrame.Frame, InputFrame.Input);
+        }
+
+        if (bRejectedForeignPlayer)
+        {
+            Stats.RejectedForeignPlayerPackets++;
+            // Rate limited: the first rejection, then one line per 120 (about 2 s of
+            // a 60 Hz stream), so a misbehaving peer cannot flood the log.
+            if (Stats.RejectedForeignPlayerPackets == 1 || Stats.RejectedForeignPlayerPackets % 120 == 0)
+            {
+                UE_LOG(LogRollbackCore, Warning, TEXT("RollbackNet: rejected input packet from %s carrying a player id it does not own (%d rejected so far)."),
+                    *Sender->ToString(true), Stats.RejectedForeignPlayerPackets);
+            }
         }
 
         Peer->bAckDirty = true;
@@ -869,6 +896,43 @@ void URollbackNetSubsystem::CacheRemoteInput(int32 PlayerId, int32 Frame, const 
     }
 
     PlayerInputs.Remove(Frame - 600);
+}
+
+// FORK: there is no explicit player-id assignment on the wire to check against: the
+// PlayerId a peer was connected with is only a label (in practice it is not even the
+// id its packets carry, and one peer may host several local players). So the rule is
+// the minimal safe one:
+//  1. a player id this machine has sent for (a key of LocalInputHistory) is ours, and
+//     no peer may send it back to us;
+//  2. the first peer to send a player id owns it; the same id from any OTHER peer is
+//     rejected for as long as the owner is still in the peer list (if the owner left,
+//     the id is free again, e.g. a reconnect from a new port).
+bool URollbackNetSubsystem::ClaimRemotePlayerForPeer(const FRemotePeer& Peer, int32 PlayerId)
+{
+    if (LocalInputHistory.Contains(PlayerId) || !Peer.Endpoint.IsValid())
+    {
+        return false;
+    }
+
+    const FString PeerKey = Peer.Endpoint->ToString(true);
+    if (const FString* Owner = RemotePlayerOwners.Find(PlayerId))
+    {
+        if (*Owner == PeerKey)
+        {
+            return true;
+        }
+
+        for (const FRemotePeer& Other : Peers)
+        {
+            if (Other.Endpoint.IsValid() && Other.Endpoint->ToString(true) == *Owner)
+            {
+                return false;
+            }
+        }
+    }
+
+    RemotePlayerOwners.Add(PlayerId, PeerKey);
+    return true;
 }
 
 URollbackNetSubsystem::FRemotePeer* URollbackNetSubsystem::FindPeerByEndpoint(const FInternetAddr& Addr)

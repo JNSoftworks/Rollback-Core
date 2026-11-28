@@ -801,6 +801,205 @@ bool FRollbackPeerDisconnectTest::RunTest(const FString& Parameters)
     return true;
 }
 
+// FORK: two local players sending alternately through ONE subsystem (two fighters on
+// one PC, or a human plus a bot). The history of sent inputs used to be keyed by frame
+// only, so the second player overwrote the first and the redundant frames of every
+// packet carried one player's id with the other player's input. Under packet loss the
+// receiver has to end with the right input for every (player, frame), including the
+// frames it only got through redundancy.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackPerPlayerRedundancyTest, "RollbackCore.Network.PerPlayerRedundancy", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackPerPlayerRedundancyTest::RunTest(const FString& Parameters)
+{
+    UWorld* WorldA = RollbackCore::Tests::CreateTestWorld();
+    UWorld* WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(WorldB);
+        RollbackCore::Tests::DestroyTestWorld(WorldA);
+    };
+
+    URollbackNetSubsystem* NetA = WorldA->GetSubsystem<URollbackNetSubsystem>();
+    URollbackNetSubsystem* NetB = WorldB->GetSubsystem<URollbackNetSubsystem>();
+    if (!TestNotNull(TEXT("Net A exists"), NetA) || !TestNotNull(TEXT("Net B exists"), NetB))
+    {
+        return false;
+    }
+
+    const int32 BasePort = 29000 + FMath::RandRange(0, 800);
+    FRollbackTransportConfig ConfigA;
+    ConfigA.LocalPort = BasePort;
+    ConfigA.InputRedundancyFrames = 8;
+    // Seeded simulator (see PacketSimulationSeed): the same packets drop every run.
+    ConfigA.bEnablePacketLossSimulation = true;
+    ConfigA.SimulatedOutgoingPacketLossPercent = 30.0f;
+
+    FRollbackTransportConfig ConfigB;
+    ConfigB.LocalPort = BasePort + 1;
+
+    FString Error;
+    TestTrue(TEXT("B transport starts"), NetB->StartUdpPeer(ConfigB, Error));
+    Error.Reset();
+    TestTrue(TEXT("A transport starts"), NetA->StartUdpPeer(ConfigA, Error));
+    Error.Reset();
+    TestTrue(TEXT("B connects to A"), NetB->ConnectToPeer(1, TEXT("127.0.0.1"), BasePort, Error));
+    Error.Reset();
+    TestTrue(TEXT("A connects to B"), NetA->ConnectToPeer(2, TEXT("127.0.0.1"), BasePort + 1, Error));
+
+    // Distinct, recognisable input per (player, frame).
+    auto MakeInput = [](int32 PlayerId, int32 Frame)
+    {
+        FRollbackInput Input;
+        Input.Buttons = PlayerId * 1000 + Frame;
+        return Input;
+    };
+
+    constexpr int32 NumFrames = 60;
+    for (int32 Frame = 0; Frame < NumFrames; ++Frame)
+    {
+        NetA->SendInputFrame(1, Frame, MakeInput(1, Frame), false);
+        NetA->SendInputFrame(2, Frame, MakeInput(2, Frame), false);
+        NetA->FlushTransport();
+        NetB->FlushTransport();
+    }
+    for (int32 Attempt = 0; Attempt < 20; ++Attempt)
+    {
+        FPlatformProcess::Sleep(0.01f);
+        NetA->FlushTransport();
+        NetB->FlushTransport();
+    }
+
+    TestTrue(TEXT("The simulator really dropped packets"), NetA->GetTransportStats().PacketsDroppedBySimulation > 0);
+
+    // The last frames only travel in a handful of packets, so only the frames that
+    // have a full redundancy window behind them are required to be present. Every
+    // frame that IS present must be exactly the right player's input.
+    int32 WrongCount = 0;
+    int32 MissingCount = 0;
+    for (int32 PlayerId = 1; PlayerId <= 2; ++PlayerId)
+    {
+        for (int32 Frame = 0; Frame < NumFrames; ++Frame)
+        {
+            FRollbackInput Received;
+            if (!NetB->ConsumeRemoteInput(PlayerId, Frame, Received))
+            {
+                if (Frame < NumFrames - 10)
+                {
+                    ++MissingCount;
+                }
+                continue;
+            }
+            if (Received != MakeInput(PlayerId, Frame))
+            {
+                ++WrongCount;
+            }
+        }
+    }
+
+    TestEqual(TEXT("No frame carries the other player's input"), WrongCount, 0);
+    TestEqual(TEXT("Every frame is recovered, through redundancy if its own packet was dropped"), MissingCount, 0);
+    TestEqual(TEXT("Legitimate packets are never counted as foreign"), NetB->GetTransportStats().RejectedForeignPlayerPackets, 0);
+    return true;
+}
+
+// FORK: the receiver used to accept any player id from any peer. A peer now only
+// gets the ids it owns: never one of our own local players, and never one another
+// peer already sent for.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackForeignPlayerRejectedTest, "RollbackCore.Network.ForeignPlayerRejected", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackForeignPlayerRejectedTest::RunTest(const FString& Parameters)
+{
+    UWorld* WorldA = RollbackCore::Tests::CreateTestWorld();
+    UWorld* WorldB = RollbackCore::Tests::CreateTestWorld();
+    UWorld* WorldC = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(WorldC);
+        RollbackCore::Tests::DestroyTestWorld(WorldB);
+        RollbackCore::Tests::DestroyTestWorld(WorldA);
+    };
+
+    URollbackNetSubsystem* NetA = WorldA->GetSubsystem<URollbackNetSubsystem>();
+    URollbackNetSubsystem* NetB = WorldB->GetSubsystem<URollbackNetSubsystem>();
+    URollbackNetSubsystem* NetC = WorldC->GetSubsystem<URollbackNetSubsystem>();
+    if (!NetA || !NetB || !NetC)
+    {
+        return false;
+    }
+
+    const int32 BasePort = 30000 + FMath::RandRange(0, 800);
+    FRollbackTransportConfig ConfigA;
+    ConfigA.LocalPort = BasePort;
+    FRollbackTransportConfig ConfigB;
+    ConfigB.LocalPort = BasePort + 1;
+    FRollbackTransportConfig ConfigC;
+    ConfigC.LocalPort = BasePort + 2;
+
+    FString Error;
+    TestTrue(TEXT("A starts"), NetA->StartUdpPeer(ConfigA, Error));
+    Error.Reset();
+    TestTrue(TEXT("B starts"), NetB->StartUdpPeer(ConfigB, Error));
+    Error.Reset();
+    TestTrue(TEXT("C starts"), NetC->StartUdpPeer(ConfigC, Error));
+    Error.Reset();
+    TestTrue(TEXT("A connects to B"), NetA->ConnectToPeer(2, TEXT("127.0.0.1"), BasePort + 1, Error));
+    Error.Reset();
+    TestTrue(TEXT("C connects to B"), NetC->ConnectToPeer(2, TEXT("127.0.0.1"), BasePort + 1, Error));
+    Error.Reset();
+    TestTrue(TEXT("B connects to A"), NetB->ConnectToPeer(1, TEXT("127.0.0.1"), BasePort, Error));
+    Error.Reset();
+    TestTrue(TEXT("B connects to C"), NetB->ConnectToPeer(3, TEXT("127.0.0.1"), BasePort + 2, Error));
+
+    auto Pump = [&]()
+    {
+        for (int32 Attempt = 0; Attempt < 15; ++Attempt)
+        {
+            FPlatformProcess::Sleep(0.01f);
+            NetA->FlushTransport();
+            NetB->FlushTransport();
+            NetC->FlushTransport();
+        }
+    };
+
+    FRollbackInput FromB;
+    FromB.Buttons = 90;
+    FRollbackInput FromA;
+    FromA.Buttons = 70;
+    FRollbackInput FromC;
+    FromC.Buttons = 71;
+    FRollbackInput Forged;
+    Forged.Buttons = 91;
+
+    // B owns player 9 locally.
+    NetB->SendInputFrame(9, 1, FromB, false);
+    Pump();
+
+    // A legitimately sends player 7 and becomes its owner on B.
+    NetA->SendInputFrame(7, 5, FromA, false);
+    Pump();
+    FRollbackInput Received;
+    TestTrue(TEXT("B accepts player 7 from A"), NetB->ConsumeRemoteInput(7, 5, Received));
+    TestTrue(TEXT("Player 7 from A has A's input"), Received == FromA);
+    TestEqual(TEXT("Nothing rejected yet"), NetB->GetTransportStats().RejectedForeignPlayerPackets, 0);
+
+    // C claims player 7 too (a frame A also sent, and a new one): both rejected.
+    NetC->SendInputFrame(7, 5, FromC, false);
+    NetC->SendInputFrame(7, 6, FromC, false);
+    Pump();
+    const bool bFrame5Kept = NetB->ConsumeRemoteInput(7, 5, Received) && Received == FromA;
+    TestTrue(TEXT("Player 7 frame 5 keeps the input from A"), bFrame5Kept);
+    TestFalse(TEXT("Player 7 frame 6 from C is not stored"), NetB->ConsumeRemoteInput(7, 6, Received));
+    const int32 RejectedAfterC = NetB->GetTransportStats().RejectedForeignPlayerPackets;
+    TestTrue(TEXT("C's packets are counted as rejected"), RejectedAfterC >= 2);
+
+    // A claims player 9, which is B's own local player: rejected, never stored.
+    NetA->SendInputFrame(9, 5, Forged, false);
+    Pump();
+    TestFalse(TEXT("B does not store a remote input for its own local player"), NetB->ConsumeRemoteInput(9, 5, Received));
+    TestTrue(TEXT("The claim on B's own player is counted too"), NetB->GetTransportStats().RejectedForeignPlayerPackets > RejectedAfterC);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackPerformanceStatsTest, "RollbackCore.Performance.Stats", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FRollbackPerformanceStatsTest::RunTest(const FString& Parameters)

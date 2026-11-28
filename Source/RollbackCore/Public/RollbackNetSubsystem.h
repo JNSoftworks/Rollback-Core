@@ -161,6 +161,9 @@ private:
     void RemoveAckedPackets(FRemotePeer& Peer, uint32 AckSequence, double NowSeconds);
     void CacheRemoteInput(int32 PlayerId, int32 Frame, const FRollbackInput& Input);
 
+    // FORK: true if Peer may send inputs for PlayerId (see the .cpp for the rule).
+    bool ClaimRemotePlayerForPeer(const FRemotePeer& Peer, int32 PlayerId);
+
     FRemotePeer* FindPeerByEndpoint(const FInternetAddr& Addr);
     FRemotePeer* FindPeerByPlayerId(int32 PlayerId);
 
@@ -191,7 +194,23 @@ private:
     FRandomStream PacketSimulationStream;
 
     TMap<int32, TMap<int32, FRollbackInput>> RemoteInputBuffer;
-    TMap<int32, FRollbackInput> LocalInputHistory;
+    /**
+     * FORK: the history of inputs we SENT is keyed by player first, then frame, like
+     * RemoteInputBuffer. It used to be keyed by frame alone, so two local fighters
+     * (two players on one PC, or a human plus a bot) overwrote each other and the
+     * redundant frames of every packet went out with one player's id and the other
+     * player's input - the peer saw a false correction every other frame. The keys
+     * of this map are also the set of player ids this machine owns locally.
+     */
+    TMap<int32, TMap<int32, FRollbackInput>> LocalInputHistory;
+
+    /**
+     * FORK: player id -> endpoint of the peer that first sent inputs for it. There is
+     * no explicit id assignment on the wire (a peer's PlayerId from ConnectToPeer is a
+     * label, it is not what its packets carry), so ownership is learned from the first
+     * accepted packet. See ClaimRemotePlayerForPeer.
+     */
+    TMap<int32, FString> RemotePlayerOwners;
     TArray<FDelayedPacket> DelayedIncomingPackets;
     TArray<FDelayedPacket> DelayedOutgoingPackets;
 

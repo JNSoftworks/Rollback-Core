@@ -124,6 +124,12 @@ struct FRollbackTransportStats
 
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Network")
     int32 ConnectedPeerCount = 0;
+
+    // FORK: input packets that carried at least one entry for a player id the sending
+    // peer does not own (one of our own local players, or one another peer already
+    // sent for). Those entries are discarded, never stored.
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Network")
+    int32 RejectedForeignPlayerPackets = 0;
 };
 
 USTRUCT(BlueprintType)
