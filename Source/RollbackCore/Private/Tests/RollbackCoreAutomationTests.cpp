@@ -15,10 +15,12 @@
 #include "Engine/World.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/ScopeExit.h"
+#include "RollbackCoreSettings.h"
 #include "RollbackDemoPawn.h"
 #include "RollbackManager.h"
 #include "RollbackNetSubsystem.h"
 #include "RollbackStateComponent.h"
+#include "RollbackTestEntity.h"
 
 namespace RollbackCore::Tests
 {
@@ -242,6 +244,224 @@ bool FRollbackUnchangedInputReplaysExactlyTest::RunTest(const FString& Parameter
     TestTrue(FString::Printf(TEXT("Rolling back to frame 0 lands where the live run did (live %s, replayed %s)"),
         *LiveLocation.ToString(), *Pawn->GetActorLocation().ToString()), Pawn->GetActorLocation() == LiveLocation);
     TestEqual(TEXT("Rolling back to frame 0 reports no desync"), Manager->DesyncCount, 0);
+    return true;
+}
+
+// FORK: the manager used to roll back as deep as it was asked, and to replay on top
+// of the present when an entity could not restore the frame. These guard the two
+// refusals: a rollback deeper than the limit, and an entity that cannot load.
+namespace RollbackCore::Tests
+{
+    struct FEntityRig
+    {
+        UWorld* World = nullptr;
+        URollbackManager* Manager = nullptr;
+        URollbackTestEntity* A = nullptr;
+        URollbackTestEntity* B = nullptr;
+        URollbackTestDesyncListener* Listener = nullptr;
+    };
+
+    /** Two test entities (ids 0 and 1, so A loads before B) on a fresh manager, plus a desync listener. */
+    bool MakeEntityRig(UWorld* World, FEntityRig& Rig)
+    {
+        Rig.World = World;
+        Rig.Manager = World->GetSubsystem<URollbackManager>();
+        if (!Rig.Manager)
+        {
+            return false;
+        }
+
+        Rig.A = NewObject<URollbackTestEntity>(GetTransientPackage());
+        Rig.A->EntityId = 0;
+        Rig.B = NewObject<URollbackTestEntity>(GetTransientPackage());
+        Rig.B->EntityId = 1;
+        Rig.Manager->RegisterEntity(Rig.A);
+        Rig.Manager->RegisterEntity(Rig.B);
+
+        Rig.Listener = NewObject<URollbackTestDesyncListener>(GetTransientPackage());
+        Rig.Manager->OnDesyncDetected.AddDynamic(Rig.Listener, &URollbackTestDesyncListener::OnDesync);
+        return true;
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackTooDeepIsCancelledTest, "RollbackCore.Rollback.TooDeepIsCancelled", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackTooDeepIsCancelledTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+
+    RollbackCore::Tests::FEntityRig Rig;
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::MakeEntityRig(World, Rig)))
+    {
+        return false;
+    }
+
+    URollbackManager* Manager = Rig.Manager;
+    Manager->MaxRollbackDepthOverride = 5;
+    TestEqual(TEXT("The override wins over the settings"), Manager->GetEffectiveMaxRollbackDepth(), 5);
+
+    for (int32 Frame = 0; Frame < 10; ++Frame)
+    {
+        Manager->AdvanceFrame();
+    }
+
+    // Frame 4 of 10 is 6 frames back: one more than the limit.
+    const bool bRolledBack = Manager->RollbackToFrame(4);
+
+    TestFalse(TEXT("A rollback deeper than the limit reports failure"), bRolledBack);
+    TestEqual(TEXT("Nothing was replayed (entity A)"), Rig.A->ReplayTickCount, 0);
+    TestEqual(TEXT("Nothing was replayed (entity B)"), Rig.B->ReplayTickCount, 0);
+    TestEqual(TEXT("State is unchanged (entity A)"), Rig.A->Value, 10);
+    TestEqual(TEXT("State is unchanged (entity B)"), Rig.B->Value, 10);
+    TestEqual(TEXT("No entity was even asked to load (A)"), Rig.A->LoadedFrames.Num(), 0);
+    TestEqual(TEXT("No entity was even asked to load (B)"), Rig.B->LoadedFrames.Num(), 0);
+    TestEqual(TEXT("The frame counter is unchanged"), Manager->CurrentFrame, 10);
+    TestFalse(TEXT("Not left replaying"), Manager->IsReplayingRollback());
+    TestEqual(TEXT("No rollback is counted"), Manager->RollbackCount, 0);
+    TestEqual(TEXT("The cancel is counted"), Manager->CancelledRollbackCount, 1);
+    TestEqual(TEXT("The cancel reason is recorded"), Manager->LastCancelReason, FString(TEXT("RollbackTooDeep")));
+    TestEqual(TEXT("The refused frame is recorded"), Manager->LastCancelledRollbackFrame, 4);
+    TestEqual(TEXT("A desync is counted"), Manager->DesyncCount, 1);
+    TestEqual(TEXT("The desync frame is the requested frame"), Manager->LastDesyncFrame, 4);
+    TestEqual(TEXT("The desync event fired once"), Rig.Listener->EventCount, 1);
+    TestEqual(TEXT("The desync event names the reason"), Rig.Listener->LastEntityName, FString(TEXT("RollbackTooDeep")));
+
+    // Exactly at the limit still rolls back, and replays to the same present.
+    const bool bAtLimit = Manager->RollbackToFrame(5);
+    TestTrue(TEXT("A rollback exactly at the limit runs"), bAtLimit);
+    TestEqual(TEXT("It replayed 5 frames (entity A)"), Rig.A->ReplayTickCount, 5);
+    TestEqual(TEXT("Replaying unchanged state lands on the same present (entity A)"), Rig.A->Value, 10);
+    TestEqual(TEXT("Replaying unchanged state lands on the same present (entity B)"), Rig.B->Value, 10);
+    TestEqual(TEXT("The frame counter is unchanged by a rollback"), Manager->CurrentFrame, 10);
+    TestEqual(TEXT("The rollback is counted"), Manager->RollbackCount, 1);
+    TestEqual(TEXT("No further cancel"), Manager->CancelledRollbackCount, 1);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackSettingsDepthLimitTest, "RollbackCore.Rollback.SettingsDepthLimitApplies", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackSettingsDepthLimitTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+
+    RollbackCore::Tests::FEntityRig Rig;
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::MakeEntityRig(World, Rig)))
+    {
+        return false;
+    }
+
+    // No override: the limit has to come from URollbackCoreSettings.
+    URollbackManager* Manager = Rig.Manager;
+    const int32 SettingsDepth = GetDefault<URollbackCoreSettings>()->MaxRollbackDepthFrames;
+    TestEqual(TEXT("Without an override the settings value is the limit"), Manager->GetEffectiveMaxRollbackDepth(), SettingsDepth);
+    if (SettingsDepth <= 0 || SettingsDepth > 100)
+    {
+        AddInfo(TEXT("Settings depth is 0 (unlimited) or very large; skipping the boundary check."));
+        return true;
+    }
+
+    for (int32 Frame = 0; Frame < SettingsDepth + 3; ++Frame)
+    {
+        Manager->AdvanceFrame();
+    }
+
+    const int32 Present = Manager->CurrentFrame;
+    TestFalse(TEXT("One frame past the settings limit is cancelled"), Manager->RollbackToFrame(Present - SettingsDepth - 1));
+    TestTrue(TEXT("Exactly the settings limit runs"), Manager->RollbackToFrame(Present - SettingsDepth));
+    TestEqual(TEXT("State is the present after the rollback that ran"), Rig.A->Value, Present);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackLoadFailureCancelsTest, "RollbackCore.Rollback.LoadFailureCancelsAndRestoresPresent", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackLoadFailureCancelsTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+
+    RollbackCore::Tests::FEntityRig Rig;
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::MakeEntityRig(World, Rig)))
+    {
+        return false;
+    }
+
+    URollbackManager* Manager = Rig.Manager;
+    for (int32 Frame = 0; Frame < 10; ++Frame)
+    {
+        Manager->AdvanceFrame();
+    }
+
+    // B loads second and refuses anything older than the present, so by the time it
+    // refuses A has already been rewound to frame 4. The present itself (frame 10)
+    // is still loadable, which is what undoing the attempt asks for.
+    Rig.B->FailLoadsBelowFrame = 10;
+
+    const bool bRolledBack = Manager->RollbackToFrame(4);
+
+    TestFalse(TEXT("A rollback an entity cannot load reports failure"), bRolledBack);
+
+    TestEqual(TEXT("A was rewound first, then put back (frames asked of A)"), Rig.A->LoadedFrames.Num(), 2);
+    if (Rig.A->LoadedFrames.Num() == 2)
+    {
+        TestEqual(TEXT("A was first asked for the rollback frame"), Rig.A->LoadedFrames[0], 4);
+        TestEqual(TEXT("A was then asked for the present"), Rig.A->LoadedFrames[1], 10);
+    }
+    TestEqual(TEXT("A is back in the present"), Rig.A->Value, 10);
+    TestEqual(TEXT("B never moved"), Rig.B->Value, 10);
+    TestEqual(TEXT("Nothing was replayed (A)"), Rig.A->ReplayTickCount, 0);
+    TestEqual(TEXT("Nothing was replayed (B)"), Rig.B->ReplayTickCount, 0);
+    TestEqual(TEXT("A was not simulated again"), Rig.A->TickCount, 10);
+    TestEqual(TEXT("B was not simulated again"), Rig.B->TickCount, 10);
+    TestEqual(TEXT("The frame counter is unchanged"), Manager->CurrentFrame, 10);
+    TestFalse(TEXT("Not left replaying"), Manager->IsReplayingRollback());
+    TestEqual(TEXT("No rollback is counted"), Manager->RollbackCount, 0);
+    TestEqual(TEXT("The cancel is counted"), Manager->CancelledRollbackCount, 1);
+    TestEqual(TEXT("The cancel names the entity that refused"), Manager->LastCancelReason, Rig.B->GetName());
+    TestEqual(TEXT("A desync is counted"), Manager->DesyncCount, 1);
+    TestEqual(TEXT("The desync event fired once"), Rig.Listener->EventCount, 1);
+    TestEqual(TEXT("The desync event names the entity that refused"), Rig.Listener->LastEntityName, Rig.B->GetName());
+
+    // The simulation carries on from the intact present.
+    Manager->AdvanceFrame();
+    TestEqual(TEXT("The next live frame continues from the present (A)"), Rig.A->Value, 11);
+    TestEqual(TEXT("The next live frame continues from the present (B)"), Rig.B->Value, 11);
+    TestEqual(TEXT("The frame counter advanced by one"), Manager->CurrentFrame, 11);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackWithinLimitStillWorksTest, "RollbackCore.Rollback.WithinLimitStillWorks", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackWithinLimitStillWorksTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+
+    RollbackCore::Tests::FEntityRig Rig;
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::MakeEntityRig(World, Rig)))
+    {
+        return false;
+    }
+
+    URollbackManager* Manager = Rig.Manager;
+    for (int32 Frame = 0; Frame < 8; ++Frame)
+    {
+        Manager->AdvanceFrame();
+    }
+
+    TestTrue(TEXT("A rollback within the limit runs"), Manager->RollbackToFrame(3));
+    TestEqual(TEXT("Both entities were restored"), Manager->LastRollbackRestoredStates, 2);
+    TestEqual(TEXT("5 frames were replayed (A)"), Rig.A->ReplayTickCount, 5);
+    TestEqual(TEXT("5 frames were replayed (B)"), Rig.B->ReplayTickCount, 5);
+    TestEqual(TEXT("Unchanged state replays to the same present (A)"), Rig.A->Value, 8);
+    TestEqual(TEXT("Unchanged state replays to the same present (B)"), Rig.B->Value, 8);
+    TestEqual(TEXT("The frame counter is unchanged"), Manager->CurrentFrame, 8);
+    TestFalse(TEXT("Not left replaying"), Manager->IsReplayingRollback());
+    TestEqual(TEXT("The rollback is counted"), Manager->RollbackCount, 1);
+    TestEqual(TEXT("Nothing was cancelled"), Manager->CancelledRollbackCount, 0);
+    TestEqual(TEXT("No desync"), Manager->DesyncCount, 0);
+    TestEqual(TEXT("No desync event"), Rig.Listener->EventCount, 0);
     return true;
 }
 
@@ -613,6 +833,9 @@ bool FRollbackPerformanceStatsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Avg state snapshot bytes >= 0"), Perf.AvgStateSnapshotBytes >= 0.0f);
     TestTrue(TEXT("Registered entity count is 1"), Perf.RegisteredEntityCount == 1);
 
+    // This test rolls back 25 frames to read the depth stat; the default limit
+    // (12) would cancel it, so the manager is told to allow it.
+    Manager->MaxRollbackDepthOverride = 30;
     Pawn->StateComp->InjectInputForFrame(5, FRollbackInput());
     Manager->RollbackToFrame(5, 10);
 

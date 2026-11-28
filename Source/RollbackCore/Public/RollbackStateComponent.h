@@ -171,7 +171,7 @@ public:
     virtual void BeginPlay() override;
     virtual void RollbackTick(float DeltaTime, int32 Frame, bool bIsReplay) override;
     virtual void SaveRollbackState(int32 Frame) override;
-    virtual void LoadRollbackState(int32 Frame) override;
+    virtual bool LoadRollbackState(int32 Frame) override;
     virtual int32 GetRollbackEntityId() const override { return RollbackEntityId; }
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback")

@@ -24,7 +24,7 @@ public:
 
     UPROPERTY(EditAnywhere, Config, Category = "Simulation",
         meta = (ClampMin = "0", ClampMax = "240", DisplayName = "Max Rollback Depth (frames)",
-                ToolTip = "Soft target for the deepest rollback the simulation will perform. Larger values tolerate worse latency at the cost of CPU."))
+                ToolTip = "FORK: enforced. The deepest rollback URollbackManager::RollbackToFrame will perform; a deeper one is cancelled and counted as a desync. 0 = no limit. Larger values tolerate worse latency at the cost of CPU. URollbackManager::MaxRollbackDepthOverride overrides it per manager."))
     int32 MaxRollbackDepthFrames = 12;
 
     UPROPERTY(EditAnywhere, Config, Category = "Networking",

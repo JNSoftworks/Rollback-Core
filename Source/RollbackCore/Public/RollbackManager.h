@@ -68,8 +68,29 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Rollback")
     void AdvanceFrame();
 
+    /**
+     * Rewinds every entity to Frame and re-simulates up to the present.
+     *
+     * FORK: returns true only if the rollback ran. It is CANCELLED - nothing
+     * replayed, every entity left in the present, a desync recorded - when
+     *  - the rollback is deeper than GetEffectiveMaxRollbackDepth() ("RollbackTooDeep"), or
+     *  - any entity cannot restore Frame (IRollbackEntity::LoadRollbackState false).
+     * Replaying anyway would re-simulate the frames on top of the present state,
+     * i.e. simulate them twice, and the two peers would silently diverge. A
+     * request for a frame that is not in the past (Frame >= CurrentFrame or
+     * negative) is ignored and returns false without recording anything.
+     * CurrentFrame and bIsReplayingRollback are never changed by a cancel.
+     */
     UFUNCTION(BlueprintCallable, Category = "Rollback")
-    void RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame = -1);
+    bool RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame = -1);
+
+    /**
+     * FORK: the deepest rollback RollbackToFrame will perform, in frames:
+     * MaxRollbackDepthOverride if it is above 0, else URollbackCoreSettings::
+     * MaxRollbackDepthFrames. 0 or less = no limit.
+     */
+    UFUNCTION(BlueprintPure, Category = "Rollback")
+    int32 GetEffectiveMaxRollbackDepth() const;
 
     /**
      * FORK: re-sorts the simulation order. Call it if an entity's
@@ -157,6 +178,27 @@ public:
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Debug")
     int32 LastRollbackSavedStates = 0;
 
+    /**
+     * FORK: per-manager override of URollbackCoreSettings::MaxRollbackDepthFrames.
+     * 0 or less = use the settings. Tests and games that deliberately roll back
+     * deeper than the project default (or want it tighter) set this instead of
+     * touching the shared settings object.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback", meta = (ClampMin = "0"))
+    int32 MaxRollbackDepthOverride = 0;
+
+    /** FORK: rollbacks refused (too deep, or an entity could not restore). */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
+    int32 CancelledRollbackCount = 0;
+
+    /** FORK: why the last cancelled rollback was cancelled: "RollbackTooDeep" or the failing entity's name. Empty if none. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
+    FString LastCancelReason;
+
+    /** FORK: the Frame the last cancelled rollback asked for, -1 if none. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
+    int32 LastCancelledRollbackFrame = -1;
+
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
     int32 DesyncCount = 0;
 
@@ -168,6 +210,9 @@ public:
 
 private:
     void SimulateFrame(int32 Frame);
+
+    /** FORK: shared bookkeeping of a refused rollback; see RollbackToFrame. */
+    void CancelRollback(int32 Frame, const FString& Reason);
 
     /** FORK: puts RegisteredEntities into a peer-independent order. */
     void SortRegisteredEntities();

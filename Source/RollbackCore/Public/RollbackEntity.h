@@ -42,9 +42,23 @@ public:
      * every rollback stepped one frame twice. An entity that keeps its own history
      * must store and look up by the same rule, or it reintroduces that bug for
      * itself alone.
+     *
+     * FORK: LoadRollbackState returns whether the state was restored EXACTLY for
+     * Frame. Return false when the entity cannot do that - the snapshot for Frame
+     * is gone (older than its ring or buffer), was never saved, or is stale - and
+     * leave the entity untouched when you do. Restoring "something close" is the
+     * worst answer: the manager would replay on top of it and the peers would
+     * silently diverge. On false the manager cancels the whole rollback, puts every
+     * other entity back to the present and reports a desync; see
+     * URollbackManager::RollbackToFrame. A stateless entity returns true.
+     *
+     * The manager also calls LoadRollbackState(CurrentFrame) to undo a cancelled
+     * rollback. The snapshot it asks for was saved moments earlier through
+     * SaveRollbackState(CurrentFrame), so an entity must be able to restore the
+     * frame it was JUST asked to save, and to land in the state it had before.
      */
 	virtual void SaveRollbackState(int32 Frame) = 0;
-	virtual void LoadRollbackState(int32 Frame) = 0;
+	virtual bool LoadRollbackState(int32 Frame) = 0;
 
     /**
      * FORK: stable identity used to order entities inside a frame.

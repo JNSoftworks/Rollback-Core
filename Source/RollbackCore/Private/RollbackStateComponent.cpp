@@ -290,8 +290,11 @@ void URollbackStateComponent::SaveRollbackState(int32 Frame)
     }
 }
 
-void URollbackStateComponent::LoadRollbackState(int32 Frame)
+bool URollbackStateComponent::LoadRollbackState(int32 Frame)
 {
+    // FORK: reports whether the state really was restored. A missing snapshot (the
+    // buffer only keeps MaxBufferSize frames) used to fall through silently and the
+    // manager replayed on top of the present as if it had rewound.
     if (const FRollbackFrameState* State = StateBuffer.Find(Frame))
     {
         AActor* Owner = GetOwner();
@@ -314,8 +317,10 @@ void URollbackStateComponent::LoadRollbackState(int32 Frame)
             LastRestoredFrame = Frame;
             LastRestoredByteCount = State->ActorData.Num();
             LastRestoredChecksum = static_cast<int32>(State->ComputeChecksum());
+            return true;
         }
     }
+    return false;
 }
 
 void URollbackStateComponent::RestoreVelocity(const FRollbackFrameState& State)

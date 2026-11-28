@@ -251,9 +251,57 @@ void URollbackManager::SimulateFrame(int32 Frame)
     }
 }
 
-void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
+int32 URollbackManager::GetEffectiveMaxRollbackDepth() const
 {
-    if (Frame >= CurrentFrame || Frame < 0) return;
+    if (MaxRollbackDepthOverride > 0)
+    {
+        return MaxRollbackDepthOverride;
+    }
+
+    const URollbackCoreSettings* Settings = GetDefault<URollbackCoreSettings>();
+    return Settings ? Settings->MaxRollbackDepthFrames : 0;
+}
+
+void URollbackManager::CancelRollback(int32 Frame, const FString& Reason)
+{
+    // FORK: a refused rollback is a desync by definition - this peer is now on a
+    // timeline the input says is wrong and cannot correct it - so it goes through
+    // the same channels as a checksum mismatch. ChecksumMismatch is 0: there is no
+    // checksum to compare, the reason is in EntityName and LastCancelReason.
+    CancelledRollbackCount++;
+    LastCancelReason = Reason;
+    LastCancelledRollbackFrame = Frame;
+    DesyncCount++;
+    LastDesyncFrame = Frame;
+
+    UE_LOG(LogRollbackCore, Warning,
+        TEXT("Rollback to frame %d (current frame %d) cancelled: %s. Nothing was replayed and the present state was kept."),
+        Frame, CurrentFrame, *Reason);
+
+    OnDesyncDetected.Broadcast(Frame, Reason, 0);
+
+    if (UWorld* World = GetWorld())
+    {
+        if (URollbackNetSubsystem* Net = World->GetSubsystem<URollbackNetSubsystem>())
+        {
+            Net->RecordDesync();
+        }
+    }
+}
+
+bool URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
+{
+    if (Frame >= CurrentFrame || Frame < 0) return false;
+
+    // FORK: depth limit first, before anything is touched. MaxRollbackDepthFrames
+    // existed in the settings but nothing read it, so a stale correction could
+    // re-simulate hundreds of frames inside a single tick.
+    const int32 MaxDepth = GetEffectiveMaxRollbackDepth();
+    if (MaxDepth > 0 && CurrentFrame - Frame > MaxDepth)
+    {
+        CancelRollback(Frame, TEXT("RollbackTooDeep"));
+        return false;
+    }
 
     const double RollbackStart = FPlatformTime::Seconds();
 
@@ -277,24 +325,68 @@ void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
         }
     }
 
-    RollbackCount++;
-    LastRollbackFrame = Frame;
-    LastRollbackEndFrame = CurrentFrame;
-    LastRollbackFramesReplayed = CurrentFrame - Frame;
-    LastRollbackRestoredStates = 0;
-    LastRollbackSavedStates = 0;
-
-    // FORK: the snapshot under Frame is the state at the START of Frame (see
-    // SimulateFrame), so restoring it and replaying from Frame re-simulates Frame
-    // exactly once - with whatever corrected input now sits in the buffer for it.
+    // FORK: every entity must restore Frame, or the rollback is cancelled. An entity
+    // that cannot (its history no longer reaches that far) used to be skipped with a
+    // log line, and the replay then ran on top of the present state: every frame
+    // from Frame on was simulated a second time for that entity.
+    //
+    // Entities load one after the other, so when the Nth one refuses the first N-1
+    // are already rewound. To put them back, the present is snapshotted first:
+    // SaveRollbackState(CurrentFrame) stores the state at the START of CurrentFrame,
+    // which is exactly what the next SimulateFrame(CurrentFrame) would save anyway,
+    // so a later LoadRollbackState(CurrentFrame) returns every entity to now. The
+    // snapshot is overwritten by that same SimulateFrame, so it never outlives the
+    // attempt as anything but a duplicate of what is about to be written.
     for (auto& Entity : RegisteredEntities)
     {
         if (Entity)
         {
-            Entity->LoadRollbackState(Frame);
-            LastRollbackRestoredStates++;
+            Entity->SaveRollbackState(CurrentFrame);
         }
     }
+
+    int32 RestoredStates = 0;
+    FString FailedEntityName;
+    for (auto& Entity : RegisteredEntities)
+    {
+        if (!Entity)
+        {
+            continue;
+        }
+
+        // The snapshot under Frame is the state at the START of Frame (see
+        // SimulateFrame), so restoring it and replaying from Frame re-simulates
+        // Frame exactly once - with whatever corrected input now sits in the buffer.
+        if (!Entity->LoadRollbackState(Frame))
+        {
+            FailedEntityName = GetNameSafe(Entity.GetObject());
+            break;
+        }
+        RestoredStates++;
+    }
+
+    if (!FailedEntityName.IsEmpty())
+    {
+        for (auto& Entity : RegisteredEntities)
+        {
+            if (Entity && !Entity->LoadRollbackState(CurrentFrame))
+            {
+                UE_LOG(LogRollbackCore, Warning,
+                    TEXT("Entity '%s' could not return to the present (frame %d) after a cancelled rollback."),
+                    *GetNameSafe(Entity.GetObject()), CurrentFrame);
+            }
+        }
+
+        CancelRollback(Frame, FailedEntityName);
+        return false;
+    }
+
+    RollbackCount++;
+    LastRollbackFrame = Frame;
+    LastRollbackEndFrame = CurrentFrame;
+    LastRollbackFramesReplayed = CurrentFrame - Frame;
+    LastRollbackRestoredStates = RestoredStates;
+    LastRollbackSavedStates = 0;
 
     bIsReplayingRollback = true;
     for (int32 SimFrame = Frame; SimFrame < CurrentFrame; ++SimFrame)
@@ -352,6 +444,8 @@ void URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
             Net->RecordRollbackTime(RollbackMs, CurrentFrame - Frame);
         }
     }
+
+    return true;
 }
 
 void URollbackManager::DrawDebugState(int32 Frame)
