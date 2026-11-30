@@ -38,6 +38,13 @@ struct FRollbackTransportConfig
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Network", meta = (ClampMin = "0", ClampMax = "32"))
     int32 InputRedundancyFrames = 8;
 
+    // FORK: cap on the input entries ONE packet carries toward one peer when it
+    // re-sends everything the peer has not confirmed yet (see SendInputFrame). It must
+    // stay under the receiver's 64-entry limit and under MaxPacketBytes (each entry is
+    // 18 bytes); SendInputFrame also lowers it further if MaxPacketBytes is small.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Network", meta = (ClampMin = "1", ClampMax = "60"))
+    int32 MaxResendFrames = 32;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Network", meta = (ClampMin = "0.01", ClampMax = "2.0"))
     float ResendAfterSeconds = 0.08f;
 
@@ -130,6 +137,11 @@ struct FRollbackTransportStats
     // sent for). Those entries are discarded, never stored.
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Network")
     int32 RejectedForeignPlayerPackets = 0;
+
+    // FORK: input entries sent that were older than the plain redundancy window, i.e.
+    // frames re-sent because the peer had not confirmed them (the burst-loss path).
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Network")
+    int32 InputFramesResent = 0;
 };
 
 USTRUCT(BlueprintType)

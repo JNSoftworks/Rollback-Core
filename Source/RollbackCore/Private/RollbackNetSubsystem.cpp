@@ -24,7 +24,10 @@ namespace RollbackNet
     // FORK: bumped 1 -> 2. Input axes now travel as quantized int16 instead of float,
     // so a peer running the old format must be rejected by the version check rather
     // than silently misreading the payload.
-    static constexpr uint8 PacketVersion = 2;
+    // FORK: bumped 2 -> 3. Every packet now ends with an input-ack block (uint8 count,
+    // then count x (int32 player id, int32 contiguous frame)), so a v2 peer would read
+    // the block as garbage or never confirm anything; reject it at the version check.
+    static constexpr uint8 PacketVersion = 3;
 
     enum class EWirePacketType : uint8
     {
@@ -60,6 +63,8 @@ bool URollbackNetSubsystem::StartUdpPeer(const FRollbackTransportConfig& InConfi
     RemoteInputBuffer.Reset();
     LocalInputHistory.Reset();
     RemotePlayerOwners.Reset();
+    ContiguousRemoteFrame.Reset();
+    BurstLossPacketsRemaining = 0;
     DelayedIncomingPackets.Reset();
     DelayedOutgoingPackets.Reset();
     PerfSimulationTimes.Reset();
@@ -238,26 +243,70 @@ bool URollbackNetSubsystem::SendInputFrame(int32 PlayerId, int32 Frame, FRollbac
     // player B's inputs.
     TMap<int32, FRollbackInput>& PlayerHistory = LocalInputHistory.FindOrAdd(PlayerId);
     PlayerHistory.Add(Frame, Input);
-    PlayerHistory.Remove(Frame - FMath::Max(Config.InputRedundancyFrames + 120, 180));
+    // FORK: the history must hold at least MaxResendFrames (+ margin) frames, because
+    // the resend below can reach back that far. 180 already covered the old maximum.
+    const int32 MaxResend = FMath::Clamp(Config.MaxResendFrames, 1, 60);
+    const int32 HistoryKeepFrames = FMath::Max3(Config.InputRedundancyFrames + 120, MaxResend + 120, 180);
+    PlayerHistory.Remove(Frame - HistoryKeepFrames);
 
-    TArray<FNetworkInputFrame> Frames;
-    for (int32 HistoryFrame = Frame - Config.InputRedundancyFrames; HistoryFrame <= Frame; ++HistoryFrame)
-    {
-        if (const FRollbackInput* FoundInput = PlayerHistory.Find(HistoryFrame))
-        {
-            FNetworkInputFrame FrameInput;
-            FrameInput.PlayerId = PlayerId;
-            FrameInput.Frame = HistoryFrame;
-            FrameInput.Input = *FoundInput;
-            Frames.Add(FrameInput);
-        }
-    }
+    // FORK: header (18) + ack-block count (1) + room for 8 ack pairs (8 x 8) stay free,
+    // so a packet full of entries still fits MaxPacketBytes. Each entry is 18 bytes.
+    const int32 EntryBudget = FMath::Max(1, (Config.MaxPacketBytes - 18 - 1 - 64) / 18);
+    const int32 MaxEntries = FMath::Min(MaxResend, EntryBudget);
 
     bool bAllSent = true;
     for (FRemotePeer& Peer : Peers)
     {
         if (Peer.bConnected && Peer.Endpoint.IsValid())
         {
+            // FORK: the frame list is built PER PEER. Unreliable packets with a fixed
+            // window of the last InputRedundancyFrames frames lose inputs forever when
+            // more consecutive packets than that are lost (a normal Wi-Fi hiccup): the
+            // receiver keeps its prediction for the hole and the two sims diverge
+            // silently. Now each packet re-sends everything since the last frame this
+            // peer confirmed contiguous (Peer.AckedLocalFrame, learned from the
+            // input-ack block of its packets).
+            int32 FirstFrame = Frame - MaxResend + 1;
+            if (const int32* Acked = Peer.AckedLocalFrame.Find(PlayerId))
+            {
+                FirstFrame = *Acked + 1;
+            }
+            // The ack is always one round trip stale, so never send less than the old
+            // redundancy window: the newest frames must still go out every packet.
+            FirstFrame = FMath::Min(FirstFrame, Frame - Config.InputRedundancyFrames);
+            // Never older than the history holds.
+            FirstFrame = FMath::Max(FirstFrame, Frame - HistoryKeepFrames + 1);
+
+            // If the hole is wider than the cap, send the OLDEST MaxEntries - 1 frames
+            // from FirstFrame plus the current frame: filling the hole is what matters
+            // (the receiver cannot advance past it), and the frames in between follow
+            // in the next packets as the ack moves forward. The current frame always
+            // goes out so the receiver's prediction never runs on stale input, even
+            // when the round trip alone is longer than the cap (very high latency).
+            const bool bCapped = (Frame - FirstFrame + 1) > MaxEntries;
+            const int32 LastFrame = bCapped ? FirstFrame + MaxEntries - 2 : Frame;
+
+            TArray<FNetworkInputFrame> Frames;
+            for (int32 HistoryFrame = FirstFrame; HistoryFrame <= Frame; ++HistoryFrame)
+            {
+                if (HistoryFrame > LastFrame && HistoryFrame != Frame)
+                {
+                    continue;
+                }
+                if (const FRollbackInput* FoundInput = PlayerHistory.Find(HistoryFrame))
+                {
+                    FNetworkInputFrame FrameInput;
+                    FrameInput.PlayerId = PlayerId;
+                    FrameInput.Frame = HistoryFrame;
+                    FrameInput.Input = *FoundInput;
+                    Frames.Add(FrameInput);
+                    if (HistoryFrame < Frame - Config.InputRedundancyFrames)
+                    {
+                        Stats.InputFramesResent++;
+                    }
+                }
+            }
+
             if (!SendInputPacket(Peer, Frames, bReliable))
             {
                 bAllSent = false;
@@ -281,6 +330,17 @@ bool URollbackNetSubsystem::ConsumeRemoteInput(int32 PlayerId, int32 Frame, FRol
 
     OutInput = FRollbackInput();
     return false;
+}
+
+int32 URollbackNetSubsystem::GetContiguousRemoteFrame(int32 PlayerId) const
+{
+    const int32* Found = ContiguousRemoteFrame.Find(PlayerId);
+    return Found ? *Found : INDEX_NONE;
+}
+
+void URollbackNetSubsystem::SimulateOutgoingBurstLoss(int32 PacketCount)
+{
+    BurstLossPacketsRemaining = FMath::Max(0, PacketCount);
 }
 
 void URollbackNetSubsystem::BufferRemoteInputForRollback(int32 PlayerId, int32 Frame, FRollbackInput Input)
@@ -503,6 +563,62 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
         return;
     }
 
+    // FORK: the whole packet (input entries, then the input-ack block) is parsed
+    // BEFORE any state changes, for every packet type. The ack block used to not
+    // exist, and Hello/Heartbeat/Ack returned early, so the ack block of those would
+    // have been skipped; a malformed block now drops the packet like a malformed entry.
+    // FORK: axes arrive as the quantized integers the sender simulated, so
+    // the receiver reconstructs exactly the sender's value. The old format
+    // carried floats that were widened back into a double FVector, so the
+    // two peers simulated different numbers and every comparison against a
+    // locally produced input reported a false mismatch.
+    TArray<FNetworkInputFrame> ParsedInputs;
+    ParsedInputs.Reserve(InputCount);
+    for (int32 Index = 0; Index < InputCount; ++Index)
+    {
+        FNetworkInputFrame InputFrame;
+        int16 AxisX = 0;
+        int16 AxisY = 0;
+        int16 AxisZ = 0;
+        Reader << InputFrame.PlayerId;
+        Reader << InputFrame.Frame;
+        Reader << InputFrame.Input.Buttons;
+        Reader << AxisX;
+        Reader << AxisY;
+        Reader << AxisZ;
+
+        if (Reader.IsError())
+        {
+            return;
+        }
+
+        InputFrame.Input.SetQuantizedAxes(FIntVector(AxisX, AxisY, AxisZ));
+        ParsedInputs.Add(InputFrame);
+    }
+
+    uint8 AckCount = 0;
+    Reader << AckCount;
+    if (Reader.IsError() || AckCount > 16)
+    {
+        return;
+    }
+
+    TArray<TPair<int32, int32>> InputAcks;
+    InputAcks.Reserve(AckCount);
+    for (int32 Index = 0; Index < AckCount; ++Index)
+    {
+        int32 AckPlayerId = 0;
+        int32 AckFrame = 0;
+        Reader << AckPlayerId;
+        Reader << AckFrame;
+        InputAcks.Emplace(AckPlayerId, AckFrame);
+    }
+
+    if (Reader.IsError())
+    {
+        return;
+    }
+
     FRemotePeer* Peer = FindPeerByEndpoint(*Sender);
 
     if (!Peer && Config.bAcceptFirstRemotePeer && Peers.Num() < Config.MaxPeers)
@@ -531,6 +647,27 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
     RemoveAckedPackets(*Peer, AckSequence, NowSeconds);
     MarkSequenceReceived(*Peer, Sequence);
 
+    // FORK: apply the input-ack block of EVERY packet type. Only ids this machine
+    // really sends for are kept (a peer cannot grow our map with arbitrary ids), and
+    // the value only moves forward: an old packet arriving late must not rewind it.
+    for (const TPair<int32, int32>& InputAck : InputAcks)
+    {
+        if (!LocalInputHistory.Contains(InputAck.Key))
+        {
+            continue;
+        }
+
+        int32* Acked = Peer->AckedLocalFrame.Find(InputAck.Key);
+        if (!Acked)
+        {
+            Peer->AckedLocalFrame.Add(InputAck.Key, InputAck.Value);
+        }
+        else if (InputAck.Value > *Acked)
+        {
+            *Acked = InputAck.Value;
+        }
+    }
+
     if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::Hello))
     {
         Peer->bAckDirty = true;
@@ -551,31 +688,11 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
     if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::Input))
     {
         bool bRejectedForeignPlayer = false;
-        for (int32 Index = 0; Index < InputCount; ++Index)
+        // FORK: lowest frame accepted per player in THIS packet, to seed the
+        // contiguous-frame base the first time a player is seen.
+        TMap<int32, int32> LowestAcceptedFrame;
+        for (const FNetworkInputFrame& InputFrame : ParsedInputs)
         {
-            // FORK: axes arrive as the quantized integers the sender simulated, so
-            // the receiver reconstructs exactly the sender's value. The old format
-            // carried floats that were widened back into a double FVector, so the
-            // two peers simulated different numbers and every comparison against a
-            // locally produced input reported a false mismatch.
-            FNetworkInputFrame InputFrame;
-            int16 AxisX = 0;
-            int16 AxisY = 0;
-            int16 AxisZ = 0;
-            Reader << InputFrame.PlayerId;
-            Reader << InputFrame.Frame;
-            Reader << InputFrame.Input.Buttons;
-            Reader << AxisX;
-            Reader << AxisY;
-            Reader << AxisZ;
-
-            if (Reader.IsError())
-            {
-                return;
-            }
-
-            InputFrame.Input.SetQuantizedAxes(FIntVector(AxisX, AxisY, AxisZ));
-
             // FORK: the entry is fully read first (the stream has to advance), then
             // dropped if this peer has no right to that player id.
             if (!ClaimRemotePlayerForPeer(*Peer, InputFrame.PlayerId))
@@ -590,6 +707,14 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
             }
 
             CacheRemoteInput(InputFrame.PlayerId, InputFrame.Frame, InputFrame.Input);
+
+            int32& Lowest = LowestAcceptedFrame.FindOrAdd(InputFrame.PlayerId, InputFrame.Frame);
+            Lowest = FMath::Min(Lowest, InputFrame.Frame);
+        }
+
+        for (const TPair<int32, int32>& Accepted : LowestAcceptedFrame)
+        {
+            AdvanceContiguousRemoteFrame(Accepted.Key, Accepted.Value);
         }
 
         if (bRejectedForeignPlayer)
@@ -767,6 +892,32 @@ bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, cons
         Writer << AxisZ;
     }
 
+    // FORK: input-ack block, on every packet type: for each remote player THIS
+    // destination peer owns, the highest frame we hold with no gap before it. The
+    // peer uses it to re-send everything after it (see SendInputFrame). Capped at 16
+    // pairs, which is what the reader accepts.
+    TArray<TPair<int32, int32>> InputAcks;
+    {
+        const FString PeerKey = Peer.Endpoint->ToString(true);
+        for (const TPair<int32, FString>& Owner : RemotePlayerOwners)
+        {
+            if (Owner.Value == PeerKey && InputAcks.Num() < 16)
+            {
+                if (const int32* Contiguous = ContiguousRemoteFrame.Find(Owner.Key))
+                {
+                    InputAcks.Emplace(Owner.Key, *Contiguous);
+                }
+            }
+        }
+    }
+    uint8 AckCount = static_cast<uint8>(InputAcks.Num());
+    Writer << AckCount;
+    for (TPair<int32, int32>& InputAck : InputAcks)
+    {
+        Writer << InputAck.Key;
+        Writer << InputAck.Value;
+    }
+
     if (Payload.Num() > Config.MaxPacketBytes)
     {
         const FString Error = FString::Printf(TEXT("Rollback packet is %d bytes, above MaxPacketBytes=%d."), Payload.Num(), Config.MaxPacketBytes);
@@ -795,6 +946,16 @@ bool URollbackNetSubsystem::SendRawPacket(const TArray<uint8>& Payload, TSharedR
     if (!Socket)
     {
         return false;
+    }
+
+    // FORK: explicit burst loss (SimulateOutgoingBurstLoss). Checked before the seeded
+    // random drop and independent of bEnablePacketLossSimulation: the caller asked for
+    // it by name. Counts as a simulated drop like the random ones.
+    if (bApplySimulation && BurstLossPacketsRemaining > 0)
+    {
+        --BurstLossPacketsRemaining;
+        Stats.PacketsDroppedBySimulation++;
+        return true;
     }
 
     // FORK: seeded stream - see PumpSocket.
@@ -896,6 +1057,26 @@ void URollbackNetSubsystem::CacheRemoteInput(int32 PlayerId, int32 Frame, const 
     }
 
     PlayerInputs.Remove(Frame - 600);
+}
+
+// FORK: contiguous-frame tracking for a REMOTE player. The first time a player is seen
+// the base is (lowest frame of that first accepted packet) - 1: we cannot ask for
+// frames from before the sender's own history, so the first packet defines the start.
+// From then on it advances while the buffer holds Contiguous + 1. A hole stops it, and
+// the sender (which is told this number) re-sends from the hole on.
+void URollbackNetSubsystem::AdvanceContiguousRemoteFrame(int32 PlayerId, int32 LowestFrameInPacket)
+{
+    const TMap<int32, FRollbackInput>* PlayerInputs = RemoteInputBuffer.Find(PlayerId);
+    if (!PlayerInputs)
+    {
+        return;
+    }
+
+    int32& Contiguous = ContiguousRemoteFrame.FindOrAdd(PlayerId, LowestFrameInPacket - 1);
+    while (PlayerInputs->Contains(Contiguous + 1))
+    {
+        ++Contiguous;
+    }
 }
 
 // FORK: there is no explicit player-id assignment on the wire to check against: the

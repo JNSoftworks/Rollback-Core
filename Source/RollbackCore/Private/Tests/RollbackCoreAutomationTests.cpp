@@ -902,6 +902,142 @@ bool FRollbackPerPlayerRedundancyTest::RunTest(const FString& Parameters)
     return true;
 }
 
+namespace RollbackCore::Tests
+{
+    // Shared body of the burst-loss tests. A sends player 1 (one frame per flush) to B;
+    // from BurstStartFrame, the next BurstPackets packets A puts on the wire are lost.
+    // OutMaxInputPacketBytes is the largest single input packet A sent (bytes on the wire).
+    static void RunBurstLossScenario(FAutomationTestBase& Test, int32 MaxResendFrames, int32 BurstPackets, int32& OutDropped, int32& OutResent, int32& OutContiguous, int32& OutMaxInputPacketBytes, int32& OutMissing, int32& OutWrong)
+    {
+        constexpr int32 BurstStartFrame = 20;
+        constexpr int32 CheckedFrames = 80;
+        constexpr int32 SentFrames = 90; // extra frames past the checked range
+
+        UWorld* WorldA = CreateTestWorld();
+        UWorld* WorldB = CreateTestWorld();
+        ON_SCOPE_EXIT
+        {
+            DestroyTestWorld(WorldB);
+            DestroyTestWorld(WorldA);
+        };
+
+        URollbackNetSubsystem* NetA = WorldA->GetSubsystem<URollbackNetSubsystem>();
+        URollbackNetSubsystem* NetB = WorldB->GetSubsystem<URollbackNetSubsystem>();
+        if (!Test.TestNotNull(TEXT("Net A exists"), NetA) || !Test.TestNotNull(TEXT("Net B exists"), NetB))
+        {
+            return;
+        }
+
+        const int32 BasePort = 29000 + FMath::RandRange(0, 800);
+        FRollbackTransportConfig ConfigA;
+        ConfigA.LocalPort = BasePort;
+        ConfigA.InputRedundancyFrames = 8;
+        ConfigA.MaxResendFrames = MaxResendFrames;
+        // No random loss: the only packets lost are the ones SimulateOutgoingBurstLoss names.
+        FRollbackTransportConfig ConfigB;
+        ConfigB.LocalPort = BasePort + 1;
+
+        FString Error;
+        Test.TestTrue(TEXT("B transport starts"), NetB->StartUdpPeer(ConfigB, Error));
+        Error.Reset();
+        Test.TestTrue(TEXT("A transport starts"), NetA->StartUdpPeer(ConfigA, Error));
+        Error.Reset();
+        Test.TestTrue(TEXT("B connects to A"), NetB->ConnectToPeer(1, TEXT("127.0.0.1"), BasePort, Error));
+        Error.Reset();
+        Test.TestTrue(TEXT("A connects to B"), NetA->ConnectToPeer(2, TEXT("127.0.0.1"), BasePort + 1, Error));
+
+        auto MakeInput = [](int32 Frame)
+        {
+            FRollbackInput Input;
+            Input.Buttons = 5000 + Frame;
+            return Input;
+        };
+
+        OutMaxInputPacketBytes = 0;
+        for (int32 Frame = 0; Frame < SentFrames; ++Frame)
+        {
+            if (Frame == BurstStartFrame)
+            {
+                NetA->SimulateOutgoingBurstLoss(BurstPackets);
+            }
+
+            const int32 BytesBefore = NetA->GetTransportStats().BytesSent;
+            NetA->SendInputFrame(1, Frame, MakeInput(Frame), false);
+            OutMaxInputPacketBytes = FMath::Max(OutMaxInputPacketBytes, NetA->GetTransportStats().BytesSent - BytesBefore);
+
+            NetA->FlushTransport();
+            NetB->FlushTransport();
+        }
+        for (int32 Attempt = 0; Attempt < 10; ++Attempt)
+        {
+            FPlatformProcess::Sleep(0.01f);
+            NetA->FlushTransport();
+            NetB->FlushTransport();
+        }
+
+        OutMissing = 0;
+        OutWrong = 0;
+        for (int32 Frame = 0; Frame < CheckedFrames; ++Frame)
+        {
+            FRollbackInput Received;
+            if (!NetB->ConsumeRemoteInput(1, Frame, Received))
+            {
+                ++OutMissing;
+            }
+            else if (Received != MakeInput(Frame))
+            {
+                ++OutWrong;
+            }
+        }
+
+        OutDropped = NetA->GetTransportStats().PacketsDroppedBySimulation;
+        OutResent = NetA->GetTransportStats().InputFramesResent;
+        OutContiguous = NetB->GetContiguousRemoteFrame(1);
+    }
+}
+
+// FORK: a burst of lost input packets LONGER than InputRedundancyFrames. With the old
+// fixed window of 8 redundant frames, a 15-packet burst starting at frame 20 lost the
+// inputs of frames 20..26 forever (every later packet only reached 8 frames back): the
+// receiver kept its prediction for them and the two simulations diverged silently.
+// Now B confirms its contiguous frame in every packet and A re-sends from there.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackBurstLossResendTest, "RollbackCore.Network.BurstLossResend", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackBurstLossResendTest::RunTest(const FString& Parameters)
+{
+    int32 Dropped = 0, Resent = 0, Contiguous = 0, MaxBytes = 0, Missing = 0, Wrong = 0;
+    RollbackCore::Tests::RunBurstLossScenario(*this, 32, 15, Dropped, Resent, Contiguous, MaxBytes, Missing, Wrong);
+
+    // Exactly the 15 packets of the burst: A sends nothing else in this scenario (the
+    // acks it owes B for B's hello go out before frame 20, and B's packets are not
+    // simulated here).
+    TestEqual(TEXT("Exactly the burst was dropped"), Dropped, 15);
+    TestEqual(TEXT("No frame 0..79 is missing on B"), Missing, 0);
+    TestEqual(TEXT("No frame 0..79 differs from what A sent"), Wrong, 0);
+    TestTrue(TEXT("B's contiguous frame for player 1 reaches 79"), Contiguous >= 79);
+    TestTrue(TEXT("The resend path really ran"), Resent > 0);
+    return true;
+}
+
+// FORK: the per-packet cap. With MaxResendFrames = 10 and a 25-packet burst the hole
+// is filled oldest-first over several packets, and no input packet carries more than
+// 10 entries (18-byte header + 10 x 18-byte entries + the 1-byte empty ack block).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackResendRespectsCapTest, "RollbackCore.Network.ResendRespectsCap", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackResendRespectsCapTest::RunTest(const FString& Parameters)
+{
+    int32 Dropped = 0, Resent = 0, Contiguous = 0, MaxBytes = 0, Missing = 0, Wrong = 0;
+    RollbackCore::Tests::RunBurstLossScenario(*this, 10, 25, Dropped, Resent, Contiguous, MaxBytes, Missing, Wrong);
+
+    TestEqual(TEXT("Exactly the burst was dropped"), Dropped, 25);
+    TestEqual(TEXT("No frame 0..79 is missing on B"), Missing, 0);
+    TestEqual(TEXT("No frame 0..79 differs from what A sent"), Wrong, 0);
+    TestTrue(TEXT("B's contiguous frame for player 1 reaches 79"), Contiguous >= 79);
+    TestTrue(TEXT("The resend path really ran"), Resent > 0);
+    TestTrue(TEXT("No input packet is larger than 10 entries"), MaxBytes <= 18 + 10 * 18 + 1);
+    return true;
+}
+
 // FORK: the receiver used to accept any player id from any peer. A peer now only
 // gets the ids it owns: never one of our own local players, and never one another
 // peer already sent for.

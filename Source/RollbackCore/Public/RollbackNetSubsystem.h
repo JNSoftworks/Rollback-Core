@@ -52,6 +52,19 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Rollback|Network")
     bool ConsumeRemoteInput(int32 PlayerId, int32 Frame, FRollbackInput& OutInput) const;
 
+    // FORK: highest frame of this REMOTE player received with no gap before it, or
+    // INDEX_NONE if nothing has arrived. It is also what we tell the sender so it can
+    // re-send everything after it.
+    UFUNCTION(BlueprintPure, Category = "Rollback|Network")
+    int32 GetContiguousRemoteFrame(int32 PlayerId) const;
+
+    // FORK: debug/test helper. The next PacketCount packets this subsystem would put
+    // on the wire (any type, any peer, reliable resends included) are dropped and
+    // counted in Stats.PacketsDroppedBySimulation, even with bEnablePacketLossSimulation
+    // off. Simulates a Wi-Fi hiccup longer than the redundancy window.
+    UFUNCTION(BlueprintCallable, Category = "Rollback|Network|Debug", meta = (DevelopmentOnly))
+    void SimulateOutgoingBurstLoss(int32 PacketCount);
+
     UFUNCTION(BlueprintCallable, Category = "Rollback|Network")
     void BufferRemoteInputForRollback(int32 PlayerId, int32 Frame, FRollbackInput Input);
 
@@ -138,6 +151,9 @@ private:
         int32 PacketsSentToPeer = 0;
         int32 PacketsReceivedFromPeer = 0;
         double LastHeartbeatSentTime = 0.0;
+        // FORK: per LOCAL player id, the highest contiguous frame THIS peer confirmed
+        // (from the input-ack block of its packets). Only ever moves forward.
+        TMap<int32, int32> AckedLocalFrame;
     };
 
     bool TickFunction(float DeltaTime);
@@ -160,6 +176,7 @@ private:
     void MarkSequenceReceived(FRemotePeer& Peer, uint32 Sequence);
     void RemoveAckedPackets(FRemotePeer& Peer, uint32 AckSequence, double NowSeconds);
     void CacheRemoteInput(int32 PlayerId, int32 Frame, const FRollbackInput& Input);
+    void AdvanceContiguousRemoteFrame(int32 PlayerId, int32 LowestFrameInPacket);
 
     // FORK: true if Peer may send inputs for PlayerId (see the .cpp for the rule).
     bool ClaimRemotePlayerForPeer(const FRemotePeer& Peer, int32 PlayerId);
@@ -211,6 +228,13 @@ private:
      * accepted packet. See ClaimRemotePlayerForPeer.
      */
     TMap<int32, FString> RemotePlayerOwners;
+
+    // FORK: per REMOTE player id, highest frame received with no gap (see
+    // GetContiguousRemoteFrame). Absent until the first accepted entry arrives.
+    TMap<int32, int32> ContiguousRemoteFrame;
+
+    // FORK: packets still to be dropped by SimulateOutgoingBurstLoss.
+    int32 BurstLossPacketsRemaining = 0;
     TArray<FDelayedPacket> DelayedIncomingPackets;
     TArray<FDelayedPacket> DelayedOutgoingPackets;
 
