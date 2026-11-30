@@ -290,6 +290,19 @@ void URollbackStateComponent::SaveRollbackState(int32 Frame)
     }
 }
 
+bool URollbackStateComponent::GetRollbackStateFingerprint(int32 Frame, uint32& OutFingerprint) const
+{
+    // FORK: the same transform-aware checksum the manager's rollback self-check uses,
+    // now exposed through the interface so the cross-peer comparison can use it too.
+    const FRollbackFrameState* State = StateBuffer.Find(Frame);
+    if (!State)
+    {
+        return false;
+    }
+    OutFingerprint = State->ComputeChecksum();
+    return true;
+}
+
 bool URollbackStateComponent::LoadRollbackState(int32 Frame)
 {
     // FORK: reports whether the state really was restored. A missing snapshot (the

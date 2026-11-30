@@ -65,6 +65,17 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Rollback|Network|Debug", meta = (DevelopmentOnly))
     void SimulateOutgoingBurstLoss(int32 PacketCount);
 
+    /**
+     * FORK: sends this machine's combined state fingerprint of Frame to every
+     * connected peer, unreliably. Each packet carries the LAST 4 fingerprints sent
+     * (redundancy instead of reliability: a lost one is simply never compared).
+     * Called by URollbackManager; see StateFingerprintIntervalFrames.
+     */
+    void SendStateFingerprint(int32 Frame, uint32 Fingerprint);
+
+    /** FORK: hands over (and clears) the fingerprints received from peers. Duplicates are possible. */
+    void ConsumeRemoteStateFingerprints(TArray<TPair<int32, uint32>>& Out);
+
     UFUNCTION(BlueprintCallable, Category = "Rollback|Network")
     void BufferRemoteInputForRollback(int32 PlayerId, int32 Frame, FRollbackInput Input);
 
@@ -169,7 +180,7 @@ private:
     bool SendHeartbeat(FRemotePeer& Peer);
     bool SendAck(FRemotePeer& Peer);
     bool SendInputPacket(FRemotePeer& Peer, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable);
-    bool SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable);
+    bool SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable, const TArray<TPair<int32, uint32>>* Fingerprints = nullptr);
     bool SendRawPacket(const TArray<uint8>& Payload, TSharedRef<FInternetAddr> Destination, bool bApplySimulation);
     bool SendRawPacketNow(const TArray<uint8>& Payload, const FInternetAddr& Destination);
 
@@ -232,6 +243,12 @@ private:
     // FORK: per REMOTE player id, highest frame received with no gap (see
     // GetContiguousRemoteFrame). Absent until the first accepted entry arrives.
     TMap<int32, int32> ContiguousRemoteFrame;
+
+    // FORK: last 4 state fingerprints we sent (newest last), re-sent in every fingerprint packet.
+    TArray<TPair<int32, uint32>> RecentLocalFingerprints;
+
+    // FORK: fingerprints received and not yet consumed by the manager. Bounded.
+    TArray<TPair<int32, uint32>> PendingRemoteFingerprints;
 
     // FORK: packets still to be dropped by SimulateOutgoingBurstLoss.
     int32 BurstLossPacketsRemaining = 0;

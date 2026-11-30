@@ -35,6 +35,8 @@ namespace RollbackNet
         Input = 2,
         Ack = 3,
         Heartbeat = 4,
+        // FORK: carries the state fingerprint block after the input-ack block.
+        StateFingerprint = 5,
     };
 }
 
@@ -619,6 +621,33 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
         return;
     }
 
+    // FORK: StateFingerprint packets carry one more block after the ack block: a
+    // uint8 count (at most 8) then count x (int32 frame, uint32 fingerprint). Parsed
+    // here with everything else so a malformed one drops the packet before any state
+    // changes.
+    TArray<TPair<int32, uint32>> ParsedFingerprints;
+    if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::StateFingerprint))
+    {
+        uint8 FingerprintCount = 0;
+        Reader << FingerprintCount;
+        if (Reader.IsError() || FingerprintCount > 8)
+        {
+            return;
+        }
+        for (int32 Index = 0; Index < FingerprintCount; ++Index)
+        {
+            int32 FingerprintFrame = 0;
+            uint32 Fingerprint = 0;
+            Reader << FingerprintFrame;
+            Reader << Fingerprint;
+            ParsedFingerprints.Emplace(FingerprintFrame, Fingerprint);
+        }
+        if (Reader.IsError())
+        {
+            return;
+        }
+    }
+
     FRemotePeer* Peer = FindPeerByEndpoint(*Sender);
 
     if (!Peer && Config.bAcceptFirstRemotePeer && Peers.Num() < Config.MaxPeers)
@@ -682,6 +711,20 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
 
     if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::Ack))
     {
+        return;
+    }
+
+    if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::StateFingerprint))
+    {
+        for (const TPair<int32, uint32>& Fingerprint : ParsedFingerprints)
+        {
+            PendingRemoteFingerprints.Add(Fingerprint);
+        }
+        // The manager consumes these every frame; the cap only matters if it stops.
+        while (PendingRemoteFingerprints.Num() > 64)
+        {
+            PendingRemoteFingerprints.RemoveAt(0);
+        }
         return;
     }
 
@@ -847,7 +890,42 @@ bool URollbackNetSubsystem::SendInputPacket(FRemotePeer& Peer, const TArray<FNet
     return SendPacket(Peer, static_cast<uint8>(RollbackNet::EWirePacketType::Input), InputFrames, bReliable);
 }
 
-bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable)
+void URollbackNetSubsystem::SendStateFingerprint(int32 Frame, uint32 Fingerprint)
+{
+    // FORK: unreliable on purpose. Each packet repeats the last 4 fingerprints, so a
+    // single loss is covered by the next one and a long loss just means that frame
+    // is never compared - which is harmless, unlike a retransmit queue for a check.
+    bool bKnown = false;
+    for (const TPair<int32, uint32>& Recent : RecentLocalFingerprints)
+    {
+        bKnown |= (Recent.Key == Frame);
+    }
+    if (!bKnown)
+    {
+        RecentLocalFingerprints.Emplace(Frame, Fingerprint);
+        while (RecentLocalFingerprints.Num() > 4)
+        {
+            RecentLocalFingerprints.RemoveAt(0);
+        }
+    }
+
+    const TArray<FNetworkInputFrame> NoInputs;
+    for (FRemotePeer& Peer : Peers)
+    {
+        if (Peer.bConnected)
+        {
+            SendPacket(Peer, static_cast<uint8>(RollbackNet::EWirePacketType::StateFingerprint), NoInputs, false, &RecentLocalFingerprints);
+        }
+    }
+}
+
+void URollbackNetSubsystem::ConsumeRemoteStateFingerprints(TArray<TPair<int32, uint32>>& Out)
+{
+    Out.Append(PendingRemoteFingerprints);
+    PendingRemoteFingerprints.Reset();
+}
+
+bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable, const TArray<TPair<int32, uint32>>* Fingerprints)
 {
     if (!Peer.Endpoint.IsValid())
     {
@@ -916,6 +994,20 @@ bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, cons
     {
         Writer << InputAck.Key;
         Writer << InputAck.Value;
+    }
+
+    // FORK: fingerprint block, only for StateFingerprint packets (see the reader).
+    if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::StateFingerprint))
+    {
+        uint8 FingerprintCount = Fingerprints ? static_cast<uint8>(FMath::Min(Fingerprints->Num(), 8)) : 0;
+        Writer << FingerprintCount;
+        for (int32 Index = 0; Index < FingerprintCount; ++Index)
+        {
+            int32 FingerprintFrame = (*Fingerprints)[Index].Key;
+            uint32 Fingerprint = (*Fingerprints)[Index].Value;
+            Writer << FingerprintFrame;
+            Writer << Fingerprint;
+        }
     }
 
     if (Payload.Num() > Config.MaxPacketBytes)

@@ -195,6 +195,150 @@ void URollbackManager::AdvanceFrame()
         DebugScrubFrame = FMath::Max(0, CurrentFrame - DebugLiveFrameLag);
     }
     CurrentFrame++;
+
+    // FORK: after CurrentFrame moved on, so snapshot S exists for every S < CurrentFrame.
+    // Never reached from a rollback replay (that runs SimulateFrame directly), so a
+    // correction cannot send a fingerprint of a half-replayed past.
+    UpdateStateFingerprints();
+}
+
+void URollbackManager::UpdateStateFingerprints()
+{
+    const int32 Interval = StateFingerprintIntervalFrames;
+    UWorld* World = GetWorld();
+    URollbackNetSubsystem* Net = World ? World->GetSubsystem<URollbackNetSubsystem>() : nullptr;
+    if (Interval <= 0 || !Net || !Net->IsConnectedToPeer())
+    {
+        // Nothing to compare against. Keep the cursor at the present so connecting
+        // late does not make us walk (and count as skipped) every frame played alone.
+        NextFingerprintFrame = FMath::Max(NextFingerprintFrame, CurrentFrame);
+        return;
+    }
+
+    // A frame that stays unconfirmed past the rollback depth can no longer be
+    // corrected: the correction was either refused (already reported as a desync) or
+    // the input will never arrive. Fingerprinting it would compare a guess.
+    const int32 EffectiveDepth = GetEffectiveMaxRollbackDepth();
+    const int32 GiveUpAfter = EffectiveDepth > 0 ? EffectiveDepth : 60;
+
+    NextFingerprintFrame = ((FMath::Max(NextFingerprintFrame, 0) + Interval - 1) / Interval) * Interval;
+
+    while (NextFingerprintFrame < CurrentFrame)
+    {
+        const int32 Candidate = NextFingerprintFrame;
+
+        bool bConfirmed = true;
+        for (const auto& Entity : RegisteredEntities)
+        {
+            if (Entity && !Entity->IsRollbackInputConfirmed(Candidate - 1))
+            {
+                bConfirmed = false;
+                break;
+            }
+        }
+
+        if (!bConfirmed)
+        {
+            if (CurrentFrame - Candidate > GiveUpAfter)
+            {
+                SkippedStateFingerprints++;
+                NextFingerprintFrame += Interval;
+                continue;
+            }
+            break; // retry next frame
+        }
+
+        // Order-dependent FNV-1a over the per-entity values, in the deterministic
+        // entity order. ALL entities must answer, or the frame is dropped whole: a
+        // partial hash would cover a different set than the peer's.
+        uint32 Combined = 2166136261u;
+        bool bAllAvailable = true;
+        int32 EntityCount = 0;
+        for (const auto& Entity : RegisteredEntities)
+        {
+            if (!Entity)
+            {
+                continue;
+            }
+
+            uint32 Fingerprint = 0;
+            if (!Entity->GetRollbackStateFingerprint(Candidate, Fingerprint))
+            {
+                bAllAvailable = false;
+                break;
+            }
+            for (int32 Shift = 0; Shift < 32; Shift += 8)
+            {
+                Combined = (Combined ^ ((Fingerprint >> Shift) & 0xFFu)) * 16777619u;
+            }
+            ++EntityCount;
+        }
+
+        if (bAllAvailable && EntityCount > 0)
+        {
+            LocalStateFingerprints.Add(Candidate, Combined);
+            Net->SendStateFingerprint(Candidate, Combined);
+            SentStateFingerprints++;
+        }
+        else
+        {
+            SkippedStateFingerprints++;
+        }
+        NextFingerprintFrame += Interval;
+    }
+
+    // Bring in what the peers sent. A frame already compared is ignored (the packets
+    // repeat the last few fingerprints for redundancy); the map is bounded.
+    TArray<TPair<int32, uint32>> Incoming;
+    Net->ConsumeRemoteStateFingerprints(Incoming);
+    for (const TPair<int32, uint32>& Remote : Incoming)
+    {
+        if (!ComparedFingerprintFrames.Contains(Remote.Key) && RemoteStateFingerprints.Num() < 64)
+        {
+            RemoteStateFingerprints.Add(Remote.Key, Remote.Value);
+        }
+    }
+
+    for (const TPair<int32, uint32>& Local : LocalStateFingerprints)
+    {
+        if (bSkipStateFingerprintComparison)
+        {
+            break;
+        }
+        const uint32* Remote = RemoteStateFingerprints.Find(Local.Key);
+        if (!Remote || ComparedFingerprintFrames.Contains(Local.Key))
+        {
+            continue;
+        }
+
+        ComparedFingerprintFrames.Add(Local.Key);
+        if (*Remote == Local.Value)
+        {
+            ComparedStateFingerprints++;
+            continue;
+        }
+
+        DesyncCount++;
+        LastDesyncFrame = Local.Key;
+        UE_LOG(LogRollbackCore, Warning,
+            TEXT("State fingerprint mismatch at frame %d: local %08x, remote %08x."), Local.Key, Local.Value, *Remote);
+        OnDesyncDetected.Broadcast(Local.Key, TEXT("StateFingerprint"), static_cast<int32>(Local.Value ^ *Remote));
+        Net->RecordDesync();
+    }
+
+    const int32 Cutoff = CurrentFrame - 8 * Interval;
+    for (auto It = LocalStateFingerprints.CreateIterator(); It; ++It)
+    {
+        if (It.Key() < Cutoff) { It.RemoveCurrent(); }
+    }
+    for (auto It = RemoteStateFingerprints.CreateIterator(); It; ++It)
+    {
+        if (It.Key() < Cutoff) { It.RemoveCurrent(); }
+    }
+    for (auto It = ComparedFingerprintFrames.CreateIterator(); It; ++It)
+    {
+        if (*It < Cutoff) { It.RemoveCurrent(); }
+    }
 }
 
 void URollbackManager::SimulateFrame(int32 Frame)

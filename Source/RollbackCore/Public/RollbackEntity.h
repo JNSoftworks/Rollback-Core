@@ -73,4 +73,34 @@ public:
      * order is not guaranteed to match other peers.
      */
     virtual int32 GetRollbackEntityId() const { return INDEX_NONE; }
+
+    /**
+     * FORK: fingerprint of the snapshot stored under Frame, for the cross-peer
+     * desync check (URollbackManager::StateFingerprintIntervalFrames). Same frame
+     * convention as SaveRollbackState / LoadRollbackState: it is the state Frame's
+     * input is applied to.
+     *
+     * The manager's old desync check only looked at URollbackStateComponent and only
+     * compared a machine with ITSELF before and after a rollback, so an entity that
+     * implements IRollbackEntity directly was never checked, and two machines never
+     * compared state at all. This is the hook that fixes both.
+     *
+     * Return false when the snapshot for Frame is not available (gone from the ring,
+     * never saved): the manager then drops that whole frame rather than send a
+     * fingerprint over a different set of entities than the peer hashed. Hash every
+     * field that affects the simulation, by value (never raw struct memory: padding).
+     *
+     * The default is a stateless entity: neutral 0, always available. An entity WITH
+     * real state that does not override this is simply not checked.
+     */
+    virtual bool GetRollbackStateFingerprint(int32 Frame, uint32& OutFingerprint) const { OutFingerprint = 0; return true; }
+
+    /**
+     * FORK: true when every input this entity consumed for frames <= Frame is final:
+     * never predicted, or the prediction was already reconciled AND the frames after
+     * it re-simulated. A snapshot built on a guess can still legitimately differ from
+     * the peer's, so the manager fingerprints a frame only once ALL entities say true
+     * for the frame before it. An entity driven by local input returns true.
+     */
+    virtual bool IsRollbackInputConfirmed(int32 Frame) const { return true; }
 };

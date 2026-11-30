@@ -208,6 +208,41 @@ public:
     UPROPERTY(BlueprintAssignable, Category = "Rollback|Desync")
     FRollbackDesyncSignature OnDesyncDetected;
 
+    /**
+     * FORK: every this-many frames, while a peer is connected, the manager hashes the
+     * snapshot of that frame across ALL entities (IRollbackEntity::
+     * GetRollbackStateFingerprint), sends the hash to the peers and compares it with
+     * the one they sent for the same frame. A mismatch is a real desync - float
+     * differences between CPUs, a lost input nobody noticed - and goes through the
+     * normal desync path (DesyncCount, OnDesyncDetected with EntityName
+     * "StateFingerprint", RecordDesync). 0 = off.
+     *
+     * Both peers must register the same set of entities and use the same interval.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Desync", meta = (ClampMin = "0"))
+    int32 StateFingerprintIntervalFrames = 30;
+
+    /**
+     * FORK: test/debug switch. true = fingerprints are still computed and sent but
+     * the received ones are never compared. Exists so a test can prove that the
+     * detection really comes from the comparison (RollbackCore.Desync.
+     * FingerprintNeedsComparison), i.e. the mutation check lives in the suite.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Debug")
+    bool bSkipStateFingerprintComparison = false;
+
+    /** FORK: fingerprints computed and sent. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
+    int32 SentStateFingerprints = 0;
+
+    /** FORK: local/remote pairs that were compared and matched. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
+    int32 ComparedStateFingerprints = 0;
+
+    /** FORK: candidate frames dropped without a fingerprint (unconfirmed input past the rollback depth, or an entity could not provide one). */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
+    int32 SkippedStateFingerprints = 0;
+
 private:
     void SimulateFrame(int32 Frame);
 
@@ -216,6 +251,19 @@ private:
 
     /** FORK: puts RegisteredEntities into a peer-independent order. */
     void SortRegisteredEntities();
+
+    /** FORK: end-of-AdvanceFrame work of the cross-peer state fingerprint check. */
+    void UpdateStateFingerprints();
+
+    /** Next frame (a multiple of the interval) not yet sent or skipped. */
+    int32 NextFingerprintFrame = 0;
+
+    /** Frame -> combined fingerprint, ours and the peer's. Pruned to ~8 intervals. */
+    TMap<int32, uint32> LocalStateFingerprints;
+    TMap<int32, uint32> RemoteStateFingerprints;
+
+    /** Frames already compared, so a redundant duplicate is not compared again. */
+    TSet<int32> ComparedFingerprintFrames;
 
     /** FORK: kept in GetRollbackEntityId() order, never in registration order. */
     UPROPERTY()

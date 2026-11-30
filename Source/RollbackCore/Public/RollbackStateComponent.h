@@ -173,6 +173,8 @@ public:
     virtual void SaveRollbackState(int32 Frame) override;
     virtual bool LoadRollbackState(int32 Frame) override;
     virtual int32 GetRollbackEntityId() const override { return RollbackEntityId; }
+    /** FORK: FRollbackFrameState::ComputeChecksum() of StateBuffer[Frame]; false if that frame is not buffered. */
+    virtual bool GetRollbackStateFingerprint(int32 Frame, uint32& OutFingerprint) const override;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback")
     int32 MaxBufferSize = 60;

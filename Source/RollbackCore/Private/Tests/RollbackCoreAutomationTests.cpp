@@ -1180,4 +1180,243 @@ bool FRollbackPerformanceStatsTest::RunTest(const FString& Parameters)
     return true;
 }
 
+// FORK: cross-peer state fingerprint. Two worlds over loopback UDP, each with one
+// identical test entity, comparing every few frames.
+namespace RollbackCore::Tests
+{
+    struct FFingerprintRig
+    {
+        UWorld* WorldA = nullptr;
+        UWorld* WorldB = nullptr;
+        URollbackManager* ManagerA = nullptr;
+        URollbackManager* ManagerB = nullptr;
+        URollbackNetSubsystem* NetA = nullptr;
+        URollbackNetSubsystem* NetB = nullptr;
+        URollbackTestEntity* EntityA = nullptr;
+        URollbackTestEntity* EntityB = nullptr;
+        URollbackTestDesyncListener* ListenerA = nullptr;
+        URollbackTestDesyncListener* ListenerB = nullptr;
+    };
+
+    bool SetupFingerprintRig(FAutomationTestBase& Test, FFingerprintRig& Rig, int32 Interval)
+    {
+        Rig.ManagerA = Rig.WorldA->GetSubsystem<URollbackManager>();
+        Rig.ManagerB = Rig.WorldB->GetSubsystem<URollbackManager>();
+        Rig.NetA = Rig.WorldA->GetSubsystem<URollbackNetSubsystem>();
+        Rig.NetB = Rig.WorldB->GetSubsystem<URollbackNetSubsystem>();
+        if (!Rig.ManagerA || !Rig.ManagerB || !Rig.NetA || !Rig.NetB)
+        {
+            return false;
+        }
+
+        Rig.EntityA = NewObject<URollbackTestEntity>(GetTransientPackage());
+        Rig.EntityB = NewObject<URollbackTestEntity>(GetTransientPackage());
+        Rig.EntityA->EntityId = 0;
+        Rig.EntityB->EntityId = 0;
+        Rig.ManagerA->RegisterEntity(Rig.EntityA);
+        Rig.ManagerB->RegisterEntity(Rig.EntityB);
+        Rig.ManagerA->StateFingerprintIntervalFrames = Interval;
+        Rig.ManagerB->StateFingerprintIntervalFrames = Interval;
+
+        Rig.ListenerA = NewObject<URollbackTestDesyncListener>(GetTransientPackage());
+        Rig.ListenerB = NewObject<URollbackTestDesyncListener>(GetTransientPackage());
+        Rig.ManagerA->OnDesyncDetected.AddDynamic(Rig.ListenerA, &URollbackTestDesyncListener::OnDesync);
+        Rig.ManagerB->OnDesyncDetected.AddDynamic(Rig.ListenerB, &URollbackTestDesyncListener::OnDesync);
+
+        const int32 BasePort = 29000 + FMath::RandRange(0, 800);
+        FRollbackTransportConfig ConfigA;
+        ConfigA.LocalPort = BasePort;
+        FRollbackTransportConfig ConfigB;
+        ConfigB.LocalPort = BasePort + 1;
+
+        FString Error;
+        Test.TestTrue(TEXT("B transport starts"), Rig.NetB->StartUdpPeer(ConfigB, Error));
+        Error.Reset();
+        Test.TestTrue(TEXT("A transport starts"), Rig.NetA->StartUdpPeer(ConfigA, Error));
+        Error.Reset();
+        Test.TestTrue(TEXT("B connects to A"), Rig.NetB->ConnectToPeer(1, TEXT("127.0.0.1"), BasePort, Error));
+        Error.Reset();
+        Test.TestTrue(TEXT("A connects to B"), Rig.NetA->ConnectToPeer(2, TEXT("127.0.0.1"), BasePort + 1, Error));
+        return true;
+    }
+
+    /** Advances both managers in lockstep and pumps the transports after every frame. BeforeFrame(Frame) may perturb state. */
+    void RunFingerprintFrames(FFingerprintRig& Rig, int32 FirstFrame, int32 LastFrameExclusive, TFunction<void(int32)> BeforeFrame = nullptr)
+    {
+        for (int32 Frame = FirstFrame; Frame < LastFrameExclusive; ++Frame)
+        {
+            if (BeforeFrame)
+            {
+                BeforeFrame(Frame);
+            }
+            Rig.ManagerA->AdvanceFrame();
+            Rig.ManagerB->AdvanceFrame();
+            Rig.NetA->FlushTransport();
+            Rig.NetB->FlushTransport();
+            FPlatformProcess::Sleep(0.002f);
+            Rig.NetA->FlushTransport();
+            Rig.NetB->FlushTransport();
+        }
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackFingerprintMatchTest, "RollbackCore.Desync.FingerprintMatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackFingerprintMatchTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FFingerprintRig Rig;
+    Rig.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldA);
+    };
+
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupFingerprintRig(*this, Rig, 5)))
+    {
+        return false;
+    }
+
+    RollbackCore::Tests::RunFingerprintFrames(Rig, 0, 40);
+
+    TestTrue(TEXT("A sent fingerprints"), Rig.ManagerA->SentStateFingerprints > 0);
+    TestTrue(TEXT("B sent fingerprints"), Rig.ManagerB->SentStateFingerprints > 0);
+    TestTrue(TEXT("A compared fingerprints with B's"), Rig.ManagerA->ComparedStateFingerprints > 0);
+    TestTrue(TEXT("B compared fingerprints with A's"), Rig.ManagerB->ComparedStateFingerprints > 0);
+    TestEqual(TEXT("Identical simulations never report a desync (A)"), Rig.ManagerA->DesyncCount, 0);
+    TestEqual(TEXT("Identical simulations never report a desync (B)"), Rig.ManagerB->DesyncCount, 0);
+    TestEqual(TEXT("No desync event (A)"), Rig.ListenerA->EventCount, 0);
+    TestEqual(TEXT("No desync event (B)"), Rig.ListenerB->EventCount, 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackFingerprintMismatchTest, "RollbackCore.Desync.FingerprintMismatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackFingerprintMismatchTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FFingerprintRig Rig;
+    Rig.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldA);
+    };
+
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupFingerprintRig(*this, Rig, 5)))
+    {
+        return false;
+    }
+
+    constexpr int32 PerturbFrame = 12;
+    RollbackCore::Tests::RunFingerprintFrames(Rig, 0, 40, [&Rig](int32 Frame)
+    {
+        if (Frame == PerturbFrame)
+        {
+            // Outside the simulation: one machine's state drifts (a float difference,
+            // a lost input nobody noticed). Nothing else in the code path notices.
+            Rig.EntityA->Value += 1000;
+        }
+    });
+
+    TestTrue(TEXT("The divergence was detected on at least one side"), Rig.ManagerA->DesyncCount + Rig.ManagerB->DesyncCount > 0);
+    TestTrue(TEXT("Frames before the perturbation were compared and matched"), Rig.ManagerA->ComparedStateFingerprints > 0);
+
+    const URollbackTestDesyncListener* Listeners[2] = { Rig.ListenerA, Rig.ListenerB };
+    for (const URollbackTestDesyncListener* Listener : Listeners)
+    {
+        if (Listener->EventCount > 0)
+        {
+            TestEqual(TEXT("The event names the fingerprint check"), Listener->LastEntityName, FString(TEXT("StateFingerprint")));
+            TestTrue(TEXT("The event is for a frame at or after the perturbation"), Listener->LastFrame >= PerturbFrame);
+        }
+    }
+    return true;
+}
+
+// FORK: the mutation check, kept in the suite. Same perturbation as FingerprintMismatch,
+// but with the comparison switched off: nothing may be reported. If this ever reports a
+// desync, FingerprintMismatch is passing for the wrong reason.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackFingerprintNeedsComparisonTest, "RollbackCore.Desync.FingerprintNeedsComparison", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackFingerprintNeedsComparisonTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FFingerprintRig Rig;
+    Rig.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldA);
+    };
+
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupFingerprintRig(*this, Rig, 5)))
+    {
+        return false;
+    }
+
+    Rig.ManagerA->bSkipStateFingerprintComparison = true;
+    Rig.ManagerB->bSkipStateFingerprintComparison = true;
+
+    RollbackCore::Tests::RunFingerprintFrames(Rig, 0, 40, [&Rig](int32 Frame)
+    {
+        if (Frame == 12)
+        {
+            Rig.EntityA->Value += 1000;
+        }
+    });
+
+    TestTrue(TEXT("Fingerprints were still sent"), Rig.ManagerA->SentStateFingerprints > 0 && Rig.ManagerB->SentStateFingerprints > 0);
+    TestEqual(TEXT("Without the comparison nothing is compared"), Rig.ManagerA->ComparedStateFingerprints + Rig.ManagerB->ComparedStateFingerprints, 0);
+    TestEqual(TEXT("and the divergence goes unnoticed"), Rig.ManagerA->DesyncCount + Rig.ManagerB->DesyncCount, 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackFingerprintHeldBackTest, "RollbackCore.Desync.FingerprintWaitsForConfirmedInput", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackFingerprintHeldBackTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FFingerprintRig Rig;
+    Rig.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.WorldA);
+    };
+
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupFingerprintRig(*this, Rig, 5)))
+    {
+        return false;
+    }
+
+    Rig.ManagerA->MaxRollbackDepthOverride = 8;
+    Rig.EntityA->bInputConfirmed = false;
+
+    // Frame 5 is a candidate once CurrentFrame passes it, but its input is a guess:
+    // held back, not sent, and not yet given up on (10 - 5 is within the depth of 8).
+    RollbackCore::Tests::RunFingerprintFrames(Rig, 0, 10);
+    TestEqual(TEXT("Nothing is fingerprinted while the input is unconfirmed"), Rig.ManagerA->SentStateFingerprints, 0);
+    // Candidate 0 is already past the depth by now (10 - 0 > 8) and is skipped; candidate 5
+    // is still within it (10 - 5 <= 8): held back, not skipped.
+    TestEqual(TEXT("Only the frame-0 candidate is skipped; frame 5 is held back while a correction is still possible"), Rig.ManagerA->SkippedStateFingerprints, 1);
+
+    // Past the rollback depth the frame can no longer be corrected: skipped, still not sent.
+    RollbackCore::Tests::RunFingerprintFrames(Rig, 10, 40);
+    TestEqual(TEXT("Still nothing sent"), Rig.ManagerA->SentStateFingerprints, 0);
+    TestTrue(TEXT("The unreachable frames are counted as skipped"), Rig.ManagerA->SkippedStateFingerprints > 1);
+    TestEqual(TEXT("Nothing was compared (A has no local fingerprint)"), Rig.ManagerA->ComparedStateFingerprints, 0);
+    TestEqual(TEXT("Nothing was compared (B never saw one from A)"), Rig.ManagerB->ComparedStateFingerprints, 0);
+    TestEqual(TEXT("A skipped fingerprint is not a desync"), Rig.ManagerA->DesyncCount + Rig.ManagerB->DesyncCount, 0);
+
+    // Once the input is final again, the next candidate goes out and is compared.
+    Rig.EntityA->bInputConfirmed = true;
+    RollbackCore::Tests::RunFingerprintFrames(Rig, 40, 60);
+    TestTrue(TEXT("Fingerprinting resumes"), Rig.ManagerA->SentStateFingerprints > 0);
+    TestTrue(TEXT("and is compared"), Rig.ManagerA->ComparedStateFingerprints > 0);
+    TestEqual(TEXT("without a false desync"), Rig.ManagerA->DesyncCount + Rig.ManagerB->DesyncCount, 0);
+    return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

@@ -70,6 +70,22 @@ public:
     }
 
     virtual int32 GetRollbackEntityId() const override { return EntityId; }
+
+    /** What IsRollbackInputConfirmed answers; a test flips it to hold the fingerprint back. */
+    bool bInputConfirmed = true;
+
+    virtual bool GetRollbackStateFingerprint(int32 Frame, uint32& OutFingerprint) const override
+    {
+        const int32* Saved = History.Find(Frame);
+        if (!Saved)
+        {
+            return false;
+        }
+        OutFingerprint = static_cast<uint32>(*Saved) * 2654435761u + 17u;
+        return true;
+    }
+
+    virtual bool IsRollbackInputConfirmed(int32 Frame) const override { return bInputConfirmed; }
 };
 
 /** FORK: records OnDesyncDetected, which is a dynamic delegate and so needs a UFUNCTION. */
