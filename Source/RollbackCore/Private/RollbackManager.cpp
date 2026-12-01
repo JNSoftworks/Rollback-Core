@@ -74,6 +74,19 @@ void URollbackManager::Tick(float DeltaTime)
 
     while (Accumulator >= FixedStep && StepsThisTick < MaxSteps)
     {
+        // FORK: the brake. See ShouldStallForInput for the reasoning; it never applies
+        // to AdvanceFrame() itself (tests and games that own the loop drive that
+        // directly), only to this wall-clock driven loop.
+        if (ShouldStallForInput())
+        {
+            // Count the fixed steps we refuse and keep only the sub-step remainder:
+            // a backlog here would make the machine burst-run the moment the input
+            // arrives, and then stall again on the very next frame.
+            StalledSteps += FMath::Max(1, static_cast<int32>(Accumulator / FixedStep));
+            Accumulator = FMath::Fmod(Accumulator, FixedStep);
+            return;
+        }
+
         AdvanceFrame();
         Accumulator -= FixedStep;
         ++StepsThisTick;
@@ -90,6 +103,52 @@ void URollbackManager::Tick(float DeltaTime)
         // from the game driving AdvanceFrame() itself.
         Accumulator = FMath::Fmod(Accumulator, FixedStep);
     }
+}
+
+bool URollbackManager::ShouldStallForInput() const
+{
+    // Only a handshaked match: offline play and tests that never negotiated a match
+    // keep free-running exactly as before, whatever their entities report.
+    if (!bNetworkMatch || MatchState != ERollbackMatchState::Running)
+    {
+        return false;
+    }
+
+    // No depth limit means a correction can always be replayed, so there is nothing
+    // to protect by waiting.
+    const int32 Depth = GetEffectiveMaxRollbackDepth();
+    if (Depth <= 0)
+    {
+        return false;
+    }
+
+    // Off by one, worked out: RollbackToFrame(X) is allowed while CurrentFrame - X <=
+    // Depth. If we step now CurrentFrame becomes C + 1, so a frame X <= C - Depth that
+    // is still a guess could never be corrected any more (C + 1 - X > Depth): the
+    // rollback would be cancelled and the two machines would silently diverge. Not
+    // stepping keeps C - X <= Depth, i.e. the correction is still possible when the
+    // input finally arrives. Confirmation is cumulative (every older frame is
+    // confirmed too), so asking about the single oldest frame is enough.
+    //
+    // With InputDelayFrames = 2 and a depth of 12, a correction can still cover about
+    // 14 frames (~230 ms round trip at 60 fps). Beyond that, the machine that runs
+    // ahead waits for the other instead of cancelling a too-deep rollback. They cannot
+    // wait for each other forever: both stalling would need each to be more than Depth
+    // frames ahead of the other.
+    const int32 OldestRisky = CurrentFrame - Depth;
+    if (OldestRisky < MatchStartFrame)
+    {
+        return false;
+    }
+
+    for (const TScriptInterface<IRollbackEntity>& Entity : RegisteredEntities)
+    {
+        if (Entity && !Entity->IsRollbackInputConfirmed(OldestRisky))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 void URollbackManager::RegisterEntity(TScriptInterface<IRollbackEntity> Entity)

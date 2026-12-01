@@ -1812,4 +1812,98 @@ bool FRollbackMatchRollbackBeforeStartCancelledTest::RunTest(const FString& Para
     return true;
 }
 
+// FORK: the stall ("brake"). Tick() must stop taking fixed steps once the oldest
+// frame a correction could still reach is an unconfirmed guess; AdvanceFrame() never
+// stalls and a manager outside a handshaked match never stalls either.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchStallWaitsForConfirmedInputTest, "RollbackCore.Match.StallWaitsForConfirmedInput", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchStallWaitsForConfirmedInputTest::RunTest(const FString& Parameters)
+{
+    const int32 Hz = GetDefault<URollbackCoreSettings>()->FixedTickRateHz;
+    // Same expression as the manager's, so one Tick(Step) is exactly one fixed step.
+    const float Step = Hz > 0 ? 1.0f / static_cast<float>(Hz) : 1.0f / 60.0f;
+    constexpr int32 Depth = 5;
+
+    {
+        RollbackCore::Tests::FMatchRig Rig;
+        Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+        Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+        ON_SCOPE_EXIT
+        {
+            RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+            RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+        };
+        if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+        {
+            return false;
+        }
+        URollbackManager* A = Rig.Base.ManagerA;
+        URollbackManager* B = Rig.Base.ManagerB;
+
+        // The depth is part of the compared match config, so both sides set it.
+        A->MaxRollbackDepthOverride = Depth;
+        B->MaxRollbackDepthOverride = Depth;
+        TestTrue(TEXT("A begins"), A->BeginNetworkMatch(0, 5));
+        TestTrue(TEXT("B begins"), B->BeginNetworkMatch(0, 6));
+        TestTrue(TEXT("Handshake settles"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 5.0));
+        TestTrue(TEXT("A is a network match"), A->IsNetworkMatch());
+        const int32 Start = A->GetMatchStartFrame();
+
+        // A's input is a guess from the very first frame and never confirms.
+        Rig.Base.EntityA->bInputConfirmed = false;
+        for (int32 Index = 0; Index < 20; ++Index)
+        {
+            A->Tick(Step);
+        }
+        TestEqual(TEXT("A ran exactly Depth frames past the match start, then waited"), A->CurrentFrame, Start + Depth);
+        TestTrue(TEXT("The refused steps were counted"), A->StalledSteps > 0);
+
+        const int32 StalledBefore = A->StalledSteps;
+        A->Tick(Step);
+        TestEqual(TEXT("Still waiting"), A->CurrentFrame, Start + Depth);
+        TestEqual(TEXT("and still counting"), A->StalledSteps, StalledBefore + 1);
+
+        // A stalled Tick leaves no backlog: a long wait does not turn into a burst.
+        A->Tick(5.0f);
+        TestEqual(TEXT("A long stalled Tick still does not step"), A->CurrentFrame, Start + Depth);
+
+        // The stall belongs to Tick only: a game or test that drives AdvanceFrame itself is never held.
+        A->AdvanceFrame();
+        TestEqual(TEXT("AdvanceFrame is never stalled"), A->CurrentFrame, Start + Depth + 1);
+
+        // The input is final again: Tick resumes, one step per step of time (no catch-up burst).
+        Rig.Base.EntityA->bInputConfirmed = true;
+        A->Tick(Step);
+        TestEqual(TEXT("Tick resumes once the input is confirmed"), A->CurrentFrame, Start + Depth + 2);
+
+        // B's inputs are always confirmed: it free-runs.
+        for (int32 Index = 0; Index < 20; ++Index)
+        {
+            B->Tick(Step);
+        }
+        TestEqual(TEXT("A manager with confirmed input never waits"), B->CurrentFrame, Start + 20);
+        TestEqual(TEXT("and counts no stalls"), B->StalledSteps, 0);
+    }
+
+    // Offline (no handshake): unconfirmed input changes nothing, the manager free-runs as before.
+    {
+        UWorld* World = RollbackCore::Tests::CreateTestWorld();
+        ON_SCOPE_EXIT { RollbackCore::Tests::DestroyTestWorld(World); };
+        RollbackCore::Tests::FEntityRig Rig;
+        if (!TestTrue(TEXT("Offline rig built"), RollbackCore::Tests::MakeEntityRig(World, Rig)))
+        {
+            return false;
+        }
+        Rig.Manager->MaxRollbackDepthOverride = Depth;
+        Rig.A->bInputConfirmed = false;
+        for (int32 Index = 0; Index < 20; ++Index)
+        {
+            Rig.Manager->Tick(Step);
+        }
+        TestEqual(TEXT("Offline play ignores unconfirmed input"), Rig.Manager->CurrentFrame, 20);
+        TestEqual(TEXT("and never stalls"), Rig.Manager->StalledSteps, 0);
+    }
+    return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

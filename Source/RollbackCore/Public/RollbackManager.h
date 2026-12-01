@@ -255,6 +255,14 @@ public:
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
     int32 MatchStartFrame = 0;
 
+    /**
+     * FORK: fixed steps Tick() refused because stepping would have made an unconfirmed
+     * (guessed) input uncorrectable, i.e. deeper than the rollback depth. Only counts in
+     * a handshaked network match; AdvanceFrame() never stalls.
+     */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
+    int32 StalledSteps = 0;
+
     /** FORK: why the last handshake failed, empty if none did. */
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
     FString LastMatchFailReason;
@@ -329,6 +337,9 @@ private:
 
     /** FORK: puts RegisteredEntities into a peer-independent order. */
     void SortRegisteredEntities();
+
+    /** FORK: true when Tick() must not take the next fixed step; see the body for the off-by-one. */
+    bool ShouldStallForInput() const;
 
     /** FORK: end-of-AdvanceFrame work of the cross-peer state fingerprint check. */
     void UpdateStateFingerprints();
