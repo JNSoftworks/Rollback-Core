@@ -313,8 +313,9 @@ public:
      * the received ones are never compared. Exists so a test can prove that the
      * detection really comes from the comparison (RollbackCore.Desync.
      * FingerprintNeedsComparison), i.e. the mutation check lives in the suite.
+     * Deliberately NOT exposed to the editor or Blueprints: ticking it by accident
+     * would ship a game that never notices a state desync. Only C++ (tests) sets it.
      */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Debug")
     bool bSkipStateFingerprintComparison = false;
 
     /** FORK: fingerprints computed and sent. */
