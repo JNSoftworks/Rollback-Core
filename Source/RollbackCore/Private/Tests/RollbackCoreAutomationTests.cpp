@@ -1419,4 +1419,397 @@ bool FRollbackFingerprintHeldBackTest::RunTest(const FString& Parameters)
     return true;
 }
 
+// FORK: match-start handshake. Same two-world loopback rig as the fingerprint tests.
+// The core tickers do not run inside a test body, so the tests drive the handshake by
+// hand: FlushTransport on both subsystems (sockets, reliable resends, timeout) plus
+// PollMatchHandshake on both managers, with short sleeps in between.
+namespace RollbackCore::Tests
+{
+    struct FMatchRig
+    {
+        FFingerprintRig Base;
+        URollbackTestMatchListener* MatchListenerA = nullptr;
+        URollbackTestMatchListener* MatchListenerB = nullptr;
+    };
+
+    bool SetupMatchRig(FAutomationTestBase& Test, FMatchRig& Rig)
+    {
+        // Interval 0: no fingerprints. The two entities start from different frames in
+        // some tests, so a comparison would be a (correct) desync that is not the point here.
+        if (!SetupFingerprintRig(Test, Rig.Base, 0))
+        {
+            return false;
+        }
+
+        Rig.MatchListenerA = NewObject<URollbackTestMatchListener>(GetTransientPackage());
+        Rig.MatchListenerB = NewObject<URollbackTestMatchListener>(GetTransientPackage());
+        Rig.Base.ManagerA->OnMatchStarted.AddDynamic(Rig.MatchListenerA, &URollbackTestMatchListener::OnStarted);
+        Rig.Base.ManagerA->OnMatchStartFailed.AddDynamic(Rig.MatchListenerA, &URollbackTestMatchListener::OnFailed);
+        Rig.Base.ManagerB->OnMatchStarted.AddDynamic(Rig.MatchListenerB, &URollbackTestMatchListener::OnStarted);
+        Rig.Base.ManagerB->OnMatchStartFailed.AddDynamic(Rig.MatchListenerB, &URollbackTestMatchListener::OnFailed);
+        return true;
+    }
+
+    /** Pumps both machines until neither manager is WaitingForPeer any more, or MaxSeconds pass. */
+    bool PumpMatchHandshake(FFingerprintRig& Rig, double MaxSeconds)
+    {
+        const double EndSeconds = FPlatformTime::Seconds() + MaxSeconds;
+        while (FPlatformTime::Seconds() < EndSeconds)
+        {
+            Rig.NetA->FlushTransport();
+            Rig.NetB->FlushTransport();
+            Rig.ManagerA->PollMatchHandshake();
+            Rig.ManagerB->PollMatchHandshake();
+            if (Rig.ManagerA->GetMatchState() != ERollbackMatchState::WaitingForPeer
+                && Rig.ManagerB->GetMatchState() != ERollbackMatchState::WaitingForPeer)
+            {
+                return true;
+            }
+            FPlatformProcess::Sleep(0.002f);
+        }
+        return false;
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchHandshakeAgreesTest, "RollbackCore.Match.HandshakeAgrees", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchHandshakeAgreesTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FMatchRig Rig;
+    Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+    };
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+    {
+        return false;
+    }
+    URollbackManager* A = Rig.Base.ManagerA;
+    URollbackManager* B = Rig.Base.ManagerB;
+
+    // A has already played 5 frames on its own, B none: the agreed start is the higher one.
+    for (int32 Frame = 0; Frame < 5; ++Frame)
+    {
+        A->AdvanceFrame();
+    }
+    TestEqual(TEXT("A is at frame 5"), A->CurrentFrame, 5);
+    TestEqual(TEXT("B is at frame 0"), B->CurrentFrame, 0);
+    TestTrue(TEXT("Default state is Running (offline behaviour)"), A->GetMatchState() == ERollbackMatchState::Running);
+    TestFalse(TEXT("Not a network match yet"), A->IsNetworkMatch());
+
+    TestTrue(TEXT("A begins"), A->BeginNetworkMatch(0, 111));
+    TestTrue(TEXT("B begins"), B->BeginNetworkMatch(0, 222));
+    TestTrue(TEXT("A waits"), A->GetMatchState() == ERollbackMatchState::WaitingForPeer);
+    TestTrue(TEXT("B waits"), B->GetMatchState() == ERollbackMatchState::WaitingForPeer);
+
+    // Nothing moves while waiting, neither by AdvanceFrame nor by the time-based Tick.
+    for (int32 Index = 0; Index < 3; ++Index)
+    {
+        A->AdvanceFrame();
+        B->AdvanceFrame();
+        A->Tick(1.0f);
+        B->Tick(1.0f);
+    }
+    TestEqual(TEXT("A frozen while waiting"), A->CurrentFrame, 5);
+    TestEqual(TEXT("B frozen while waiting"), B->CurrentFrame, 0);
+
+    TestTrue(TEXT("Handshake settles"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 5.0));
+    TestTrue(TEXT("A runs"), A->GetMatchState() == ERollbackMatchState::Running);
+    TestTrue(TEXT("B runs"), B->GetMatchState() == ERollbackMatchState::Running);
+    TestTrue(TEXT("A is a network match"), A->IsNetworkMatch());
+    TestTrue(TEXT("B is a network match"), B->IsNetworkMatch());
+    TestEqual(TEXT("A starts at the higher frame"), A->CurrentFrame, 5);
+    TestEqual(TEXT("B jumps to the same frame"), B->CurrentFrame, 5);
+    TestEqual(TEXT("A match start frame"), A->GetMatchStartFrame(), 5);
+    TestEqual(TEXT("B match start frame"), B->GetMatchStartFrame(), 5);
+    TestEqual(TEXT("Both sides agree on the seed"), A->GetMatchSeed(), B->GetMatchSeed());
+    TestEqual(TEXT("The seed folds both proposals"), static_cast<uint32>(A->GetMatchSeed()), HashCombineFast(111u, 222u));
+    TestTrue(TEXT("and is neither proposal alone"), A->GetMatchSeed() != 111 && A->GetMatchSeed() != 222);
+    TestEqual(TEXT("A got OnMatchStarted once"), Rig.MatchListenerA->StartedCount, 1);
+    TestEqual(TEXT("B got OnMatchStarted once"), Rig.MatchListenerB->StartedCount, 1);
+    TestEqual(TEXT("Event carries the start frame"), Rig.MatchListenerB->StartedFrame, 5);
+    TestEqual(TEXT("Event carries the seed"), Rig.MatchListenerB->StartedSeed, A->GetMatchSeed());
+    TestEqual(TEXT("No failure event on A"), Rig.MatchListenerA->FailedCount, 0);
+    TestEqual(TEXT("No failure event on B"), Rig.MatchListenerB->FailedCount, 0);
+
+    A->AdvanceFrame();
+    B->AdvanceFrame();
+    TestEqual(TEXT("A simulates again"), A->CurrentFrame, 6);
+    TestEqual(TEXT("B simulates again"), B->CurrentFrame, 6);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchConfigMismatchRefusedTest, "RollbackCore.Match.ConfigMismatchRefused", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchConfigMismatchRefusedTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FMatchRig Rig;
+    Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+    };
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+    {
+        return false;
+    }
+    URollbackManager* A = Rig.Base.ManagerA;
+    URollbackManager* B = Rig.Base.ManagerB;
+
+    // FORK: a failed handshake logs an Error (the clear reason the player/dev must see), which the automation framework would turn into a test failure. Expected here, once per failing manager.
+    AddExpectedError(TEXT("Match start failed"), EAutomationExpectedErrorFlags::Contains, 2);
+    A->InputDelayFrames = 2;
+    B->InputDelayFrames = 3;
+    A->AdvanceFrame();
+    TestTrue(TEXT("A begins"), A->BeginNetworkMatch(0, 1));
+    TestTrue(TEXT("B begins"), B->BeginNetworkMatch(0, 2));
+    TestTrue(TEXT("Handshake settles"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 5.0));
+
+    TestTrue(TEXT("A failed"), A->GetMatchState() == ERollbackMatchState::Failed);
+    TestTrue(TEXT("B failed"), B->GetMatchState() == ERollbackMatchState::Failed);
+    TestTrue(TEXT("A reason names the field"), A->LastMatchFailReason.Contains(TEXT("InputDelayFrames")));
+    TestTrue(TEXT("B reason names the field"), B->LastMatchFailReason.Contains(TEXT("InputDelayFrames")));
+    TestTrue(TEXT("A reason shows both values"), A->LastMatchFailReason.Contains(TEXT("local 2, remote 3")));
+    TestTrue(TEXT("B reason shows both values"), B->LastMatchFailReason.Contains(TEXT("local 3, remote 2")));
+    TestEqual(TEXT("A got OnMatchStartFailed once"), Rig.MatchListenerA->FailedCount, 1);
+    TestEqual(TEXT("B got OnMatchStartFailed once"), Rig.MatchListenerB->FailedCount, 1);
+    TestEqual(TEXT("No start event on A"), Rig.MatchListenerA->StartedCount, 0);
+    TestEqual(TEXT("No start event on B"), Rig.MatchListenerB->StartedCount, 0);
+    TestFalse(TEXT("A is not a network match"), A->IsNetworkMatch());
+    TestFalse(TEXT("B is not a network match"), B->IsNetworkMatch());
+
+    // A failed match stays frozen: no frame is consumed, by hand or by time.
+    const int32 FrameA = A->CurrentFrame;
+    const int32 FrameB = B->CurrentFrame;
+    for (int32 Index = 0; Index < 3; ++Index)
+    {
+        A->AdvanceFrame();
+        B->AdvanceFrame();
+        A->Tick(1.0f);
+        B->Tick(1.0f);
+    }
+    TestEqual(TEXT("A frozen after failing"), A->CurrentFrame, FrameA);
+    TestEqual(TEXT("B frozen after failing"), B->CurrentFrame, FrameB);
+    TestEqual(TEXT("The failure is reported once, not on every poll"), Rig.MatchListenerA->FailedCount, 1);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchEntitySetMismatchRefusedTest, "RollbackCore.Match.EntitySetMismatchRefused", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchEntitySetMismatchRefusedTest::RunTest(const FString& Parameters)
+{
+    // The description helper first: it must name EVERY differing compared field, and
+    // must not compare StartFrame / SeedProposal (they are combined, not compared).
+    {
+        FRollbackMatchConfig Local;
+        FRollbackMatchConfig Remote;
+        TestTrue(TEXT("Identical configs are compatible"), FRollbackMatchConfig::DescribeMismatch(Local, Remote).IsEmpty());
+        Remote.StartFrame = 99;
+        Remote.SeedProposal = 12345;
+        TestTrue(TEXT("Start frame and seed proposal are not compared"), FRollbackMatchConfig::DescribeMismatch(Local, Remote).IsEmpty());
+        Remote.EntityCount = 3;
+        Remote.EntityIdsHash = 7;
+        Remote.GameConfigHash = 9;
+        const FString Description = FRollbackMatchConfig::DescribeMismatch(Local, Remote);
+        TestTrue(TEXT("Names the entity count"), Description.Contains(TEXT("EntityCount differs (local 0, remote 3)")));
+        TestTrue(TEXT("Names the entity ids hash"), Description.Contains(TEXT("EntityIdsHash")));
+        TestTrue(TEXT("Names the game config hash"), Description.Contains(TEXT("GameConfigHash")));
+    }
+
+    // Different entity COUNT on the two machines.
+    {
+        RollbackCore::Tests::FMatchRig Rig;
+        Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+        Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+        ON_SCOPE_EXIT
+        {
+            RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+            RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+        };
+        if (!TestTrue(TEXT("Rig built (count case)"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+        {
+            return false;
+        }
+
+        AddExpectedError(TEXT("Match start failed"), EAutomationExpectedErrorFlags::Contains, 2);
+        URollbackTestEntity* Extra = NewObject<URollbackTestEntity>(GetTransientPackage());
+        Extra->EntityId = 5;
+        Rig.Base.ManagerA->RegisterEntity(Extra);
+
+        TestTrue(TEXT("A begins"), Rig.Base.ManagerA->BeginNetworkMatch());
+        TestTrue(TEXT("B begins"), Rig.Base.ManagerB->BeginNetworkMatch());
+        TestTrue(TEXT("Handshake settles"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 5.0));
+        TestTrue(TEXT("A failed"), Rig.Base.ManagerA->GetMatchState() == ERollbackMatchState::Failed);
+        TestTrue(TEXT("B failed"), Rig.Base.ManagerB->GetMatchState() == ERollbackMatchState::Failed);
+        TestTrue(TEXT("A reason names the count"), Rig.Base.ManagerA->LastMatchFailReason.Contains(TEXT("EntityCount")));
+        TestTrue(TEXT("B reason names the count"), Rig.Base.ManagerB->LastMatchFailReason.Contains(TEXT("EntityCount")));
+        TestEqual(TEXT("Both got the failure event"), Rig.MatchListenerA->FailedCount + Rig.MatchListenerB->FailedCount, 2);
+    }
+
+    // Same count, different entity ID: only the ids hash differs.
+    {
+        RollbackCore::Tests::FMatchRig Rig;
+        Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+        Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+        ON_SCOPE_EXIT
+        {
+            RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+            RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+        };
+        if (!TestTrue(TEXT("Rig built (ids case)"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+        {
+            return false;
+        }
+
+        AddExpectedError(TEXT("Match start failed"), EAutomationExpectedErrorFlags::Contains, 2);
+        Rig.Base.EntityA->EntityId = 7;
+        Rig.Base.ManagerA->RefreshEntityOrder();
+
+        TestTrue(TEXT("A begins"), Rig.Base.ManagerA->BeginNetworkMatch());
+        TestTrue(TEXT("B begins"), Rig.Base.ManagerB->BeginNetworkMatch());
+        TestTrue(TEXT("Handshake settles"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 5.0));
+        TestTrue(TEXT("A failed"), Rig.Base.ManagerA->GetMatchState() == ERollbackMatchState::Failed);
+        TestTrue(TEXT("B failed"), Rig.Base.ManagerB->GetMatchState() == ERollbackMatchState::Failed);
+        TestTrue(TEXT("A reason names the ids hash"), Rig.Base.ManagerA->LastMatchFailReason.Contains(TEXT("EntityIdsHash")));
+        TestFalse(TEXT("but not the count, which matches"), Rig.Base.ManagerA->LastMatchFailReason.Contains(TEXT("EntityCount")));
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchHandshakeSurvivesLossTest, "RollbackCore.Match.HandshakeSurvivesLoss", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchHandshakeSurvivesLossTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FMatchRig Rig;
+    Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+    };
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+    {
+        return false;
+    }
+
+    // A's next packets vanish: its first proposal, its accept and the first resends.
+    // The config packets are reliable, so the handshake still has to agree.
+    Rig.Base.NetA->SimulateOutgoingBurstLoss(4);
+
+    TestTrue(TEXT("A begins"), Rig.Base.ManagerA->BeginNetworkMatch(0, 31));
+    TestTrue(TEXT("B begins"), Rig.Base.ManagerB->BeginNetworkMatch(0, 47));
+    TestTrue(TEXT("Handshake settles despite the loss"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 8.0));
+
+    TestTrue(TEXT("Packets really were dropped"), Rig.Base.NetA->GetTransportStats().PacketsDroppedBySimulation > 0);
+    TestTrue(TEXT("A runs"), Rig.Base.ManagerA->GetMatchState() == ERollbackMatchState::Running);
+    TestTrue(TEXT("B runs"), Rig.Base.ManagerB->GetMatchState() == ERollbackMatchState::Running);
+    TestEqual(TEXT("Same seed on both"), Rig.Base.ManagerA->GetMatchSeed(), Rig.Base.ManagerB->GetMatchSeed());
+    TestEqual(TEXT("Same start frame on both"), Rig.Base.ManagerA->GetMatchStartFrame(), Rig.Base.ManagerB->GetMatchStartFrame());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchTimeoutTest, "RollbackCore.Match.Timeout", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchTimeoutTest::RunTest(const FString& Parameters)
+{
+    URollbackCoreSettings* Settings = GetMutableDefault<URollbackCoreSettings>();
+    const float PreviousTimeout = Settings->MatchHandshakeTimeoutSeconds;
+    Settings->MatchHandshakeTimeoutSeconds = 0.3f;
+    ON_SCOPE_EXIT { Settings->MatchHandshakeTimeoutSeconds = PreviousTimeout; };
+
+    RollbackCore::Tests::FMatchRig Rig;
+    Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+    };
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+    {
+        return false;
+    }
+
+    // Only A begins: B never answers. The failure is logged as an Error (expected here).
+    AddExpectedError(TEXT("Match start failed"), EAutomationExpectedErrorFlags::Contains, 1);
+    TestTrue(TEXT("A begins"), Rig.Base.ManagerA->BeginNetworkMatch());
+    TestTrue(TEXT("A waits"), Rig.Base.ManagerA->GetMatchState() == ERollbackMatchState::WaitingForPeer);
+    TestTrue(TEXT("Handshake gives up"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 3.0));
+
+    TestTrue(TEXT("A failed"), Rig.Base.ManagerA->GetMatchState() == ERollbackMatchState::Failed);
+    TestTrue(TEXT("with the timeout reason"), Rig.Base.ManagerA->LastMatchFailReason.Contains(TEXT("timed out")));
+    TestEqual(TEXT("and the event"), Rig.MatchListenerA->FailedCount, 1);
+    TestTrue(TEXT("the subsystem says the same"), Rig.Base.NetA->GetMatchHandshakeFailReason().Contains(TEXT("timed out")));
+    TestTrue(TEXT("B was never asked to wait"), Rig.Base.ManagerB->GetMatchState() == ERollbackMatchState::Running);
+    TestFalse(TEXT("A is not a network match"), Rig.Base.ManagerA->IsNetworkMatch());
+
+    const int32 Frame = Rig.Base.ManagerA->CurrentFrame;
+    Rig.Base.ManagerA->AdvanceFrame();
+    TestEqual(TEXT("A stays frozen"), Rig.Base.ManagerA->CurrentFrame, Frame);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRollbackMatchRollbackBeforeStartCancelledTest, "RollbackCore.Match.RollbackBeforeStartCancelled", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRollbackMatchRollbackBeforeStartCancelledTest::RunTest(const FString& Parameters)
+{
+    RollbackCore::Tests::FMatchRig Rig;
+    Rig.Base.WorldA = RollbackCore::Tests::CreateTestWorld();
+    Rig.Base.WorldB = RollbackCore::Tests::CreateTestWorld();
+    ON_SCOPE_EXIT
+    {
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldB);
+        RollbackCore::Tests::DestroyTestWorld(Rig.Base.WorldA);
+    };
+    if (!TestTrue(TEXT("Rig built"), RollbackCore::Tests::SetupMatchRig(*this, Rig)))
+    {
+        return false;
+    }
+    URollbackManager* A = Rig.Base.ManagerA;
+    URollbackManager* B = Rig.Base.ManagerB;
+
+    // A played 5 frames alone, so it HAS snapshots of frames 0-4; the agreed start is 5.
+    for (int32 Frame = 0; Frame < 5; ++Frame)
+    {
+        A->AdvanceFrame();
+    }
+    TestTrue(TEXT("A begins"), A->BeginNetworkMatch(0, 3));
+    TestTrue(TEXT("B begins"), B->BeginNetworkMatch(0, 4));
+    TestTrue(TEXT("Handshake settles"), RollbackCore::Tests::PumpMatchHandshake(Rig.Base, 5.0));
+    TestEqual(TEXT("Both start at frame 5"), A->CurrentFrame + B->CurrentFrame, 10);
+
+    for (int32 Frame = 0; Frame < 5; ++Frame)
+    {
+        A->AdvanceFrame();
+        B->AdvanceFrame();
+    }
+    TestEqual(TEXT("A is at frame 10"), A->CurrentFrame, 10);
+    TestEqual(TEXT("B is at frame 10"), B->CurrentFrame, 10);
+
+    // Before the start: refused even on A, which still holds a snapshot of frame 3 -
+    // B has none, so replaying from it would desync the two.
+    TestFalse(TEXT("A refuses a rollback before the match start"), A->RollbackToFrame(3));
+    TestEqual(TEXT("A counted a cancelled rollback"), A->CancelledRollbackCount, 1);
+    TestEqual(TEXT("with the BeforeMatchStart reason"), A->LastCancelReason, FString(TEXT("BeforeMatchStart")));
+    TestEqual(TEXT("and the frame asked for"), A->LastCancelledRollbackFrame, 3);
+    TestEqual(TEXT("It is a desync like any cancelled rollback"), A->DesyncCount, 1);
+    TestEqual(TEXT("A stayed in the present"), A->CurrentFrame, 10);
+
+    TestFalse(TEXT("B refuses it too"), B->RollbackToFrame(4));
+    TestEqual(TEXT("B reason"), B->LastCancelReason, FString(TEXT("BeforeMatchStart")));
+
+    // The start frame itself and anything after it still work.
+    TestTrue(TEXT("Rolling back to the start frame is allowed"), B->RollbackToFrame(5));
+    TestTrue(TEXT("and after it"), A->RollbackToFrame(7));
+    TestEqual(TEXT("no new cancel on B"), B->CancelledRollbackCount, 1);
+    TestEqual(TEXT("no new cancel on A"), A->CancelledRollbackCount, 1);
+    return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

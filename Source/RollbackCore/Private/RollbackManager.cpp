@@ -28,6 +28,7 @@ void URollbackManager::Initialize(FSubsystemCollectionBase& Collection)
             : 1.0f / 60.0f;
         bEnableVisualDebugging = Settings->bEnableVisualDebuggingByDefault;
         DebugLiveFrameLag = Settings->DebugLiveFrameLag;
+        InputDelayFrames = Settings->DefaultInputDelayFrames;
     }
 
     TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &URollbackManager::TickFunction));
@@ -47,6 +48,19 @@ bool URollbackManager::TickFunction(float DeltaTime)
 
 void URollbackManager::Tick(float DeltaTime)
 {
+    // FORK: until both machines agreed on frame 0 (or after they failed to) the
+    // simulation neither steps nor builds a time backlog - otherwise the first tick
+    // after the handshake would burst through the seconds spent waiting.
+    if (MatchState != ERollbackMatchState::Running)
+    {
+        PollMatchHandshake();
+        if (MatchState != ERollbackMatchState::Running)
+        {
+            return;
+        }
+        Accumulator = 0.0;
+    }
+
     Accumulator += static_cast<double>(DeltaTime);
 
     // FORK: the number of fixed steps per engine tick is clamped. The old unbounded
@@ -175,8 +189,146 @@ void URollbackManager::SortRegisteredEntities()
     });
 }
 
+bool URollbackManager::BeginNetworkMatch(int32 GameConfigHash, int32 SeedProposal)
+{
+    UWorld* World = GetWorld();
+    URollbackNetSubsystem* Net = World ? World->GetSubsystem<URollbackNetSubsystem>() : nullptr;
+    if (!Net)
+    {
+        LastMatchFailReason = TEXT("no URollbackNetSubsystem in this world");
+        UE_LOG(LogRollbackCore, Error, TEXT("Match handshake could not start: %s."), *LastMatchFailReason);
+        return false;
+    }
+
+    if (MatchState == ERollbackMatchState::WaitingForPeer)
+    {
+        UE_LOG(LogRollbackCore, Warning, TEXT("BeginNetworkMatch ignored: a match handshake is already running."));
+        return false;
+    }
+
+    FRollbackMatchConfig Local;
+    Local.TickRateHz = FMath::RoundToInt(1.0f / FixedTimeStep);
+    Local.MaxRollbackDepthFrames = GetEffectiveMaxRollbackDepth();
+    Local.StateFingerprintIntervalFrames = StateFingerprintIntervalFrames;
+    Local.InputDelayFrames = InputDelayFrames;
+    Local.GameConfigHash = GameConfigHash;
+    Local.StartFrame = CurrentFrame;
+
+    // The roster, in simulation order: a different count or a different id anywhere
+    // would make the two machines simulate different things from frame 0.
+    uint32 IdsHash = 0;
+    int32 EntityCount = 0;
+    for (const TScriptInterface<IRollbackEntity>& Entity : RegisteredEntities)
+    {
+        if (const IRollbackEntity* Interface = Entity.GetInterface())
+        {
+            const int32 Id = Interface->GetRollbackEntityId();
+            IdsHash = FCrc::MemCrc32(&Id, sizeof(Id), IdsHash);
+            ++EntityCount;
+        }
+    }
+    Local.EntityCount = EntityCount;
+    Local.EntityIdsHash = static_cast<int32>(IdsHash);
+
+    // 0 = "pick one for me". Never used by the simulation directly: only the agreed
+    // seed (both proposals folded) is.
+    Local.SeedProposal = SeedProposal != 0
+        ? SeedProposal
+        : static_cast<int32>(static_cast<uint32>(FMath::Rand()) ^ (FPlatformTime::Cycles() * 2654435761u));
+
+    FString Error;
+    if (!Net->BeginMatchHandshake(Local, Error))
+    {
+        LastMatchFailReason = Error;
+        UE_LOG(LogRollbackCore, Error, TEXT("Match handshake could not start: %s"), *Error);
+        return false;
+    }
+
+    LastMatchFailReason.Reset();
+    MatchState = ERollbackMatchState::WaitingForPeer;
+    // The handshake may already be agreed (the peer's config was waiting for us); the
+    // poll turns that into Running right away instead of one tick later.
+    PollMatchHandshake();
+    return true;
+}
+
+void URollbackManager::PollMatchHandshake()
+{
+    if (MatchState != ERollbackMatchState::WaitingForPeer)
+    {
+        return;
+    }
+
+    UWorld* World = GetWorld();
+    URollbackNetSubsystem* Net = World ? World->GetSubsystem<URollbackNetSubsystem>() : nullptr;
+
+    FString FailReason;
+    if (!Net)
+    {
+        FailReason = TEXT("the network subsystem went away during the match handshake");
+    }
+    else
+    {
+        // The subsystem has its own tick, but the timeout is also checked from here so
+        // a manager driven by hand (tests, a game that owns the loop) cannot wait forever.
+        Net->TickMatchHandshake();
+
+        switch (Net->GetMatchHandshakeState())
+        {
+        case ERollbackMatchState::WaitingForPeer:
+            return;
+        case ERollbackMatchState::Failed:
+            FailReason = Net->GetMatchHandshakeFailReason();
+            break;
+        case ERollbackMatchState::Running:
+            if (!Net->IsMatchAgreed())
+            {
+                // Cancelled/reset behind our back: nothing will ever answer.
+                FailReason = TEXT("the match handshake was reset before it finished");
+            }
+            break;
+        }
+    }
+
+    if (!FailReason.IsEmpty())
+    {
+        MatchState = ERollbackMatchState::Failed;
+        LastMatchFailReason = FailReason;
+        UE_LOG(LogRollbackCore, Error, TEXT("Match start failed: %s"), *FailReason);
+        OnMatchStartFailed.Broadcast(FailReason);
+        return;
+    }
+
+    // Agreed. Every machine jumps to the same frame number: frames before it were
+    // never played together, so there is nothing to roll back to (RollbackToFrame
+    // refuses it) and the fingerprint cursor and its caches start fresh.
+    const FRollbackMatchConfig Agreed = Net->GetAgreedMatchConfig();
+    CurrentFrame = Agreed.AgreedStartFrame;
+    MatchStartFrame = Agreed.AgreedStartFrame;
+    MatchSeed = Agreed.AgreedSeed;
+    Accumulator = 0.0;
+    NextFingerprintFrame = CurrentFrame;
+    LocalStateFingerprints.Reset();
+    RemoteStateFingerprints.Reset();
+    ComparedFingerprintFrames.Reset();
+    DebugScrubFrame = FMath::Max(0, CurrentFrame - DebugLiveFrameLag);
+    bNetworkMatch = true;
+    MatchState = ERollbackMatchState::Running;
+    UE_LOG(LogRollbackCore, Display, TEXT("Match started at frame %d with seed %d."), MatchStartFrame, MatchSeed);
+    OnMatchStarted.Broadcast(MatchStartFrame, MatchSeed);
+}
+
 void URollbackManager::AdvanceFrame()
 {
+    // FORK: no frame is consumed before both machines agreed on frame 0, nor after the
+    // handshake failed. Verbose, not Warning: a game that ticks AdvanceFrame itself
+    // while waiting would flood the log.
+    if (MatchState != ERollbackMatchState::Running)
+    {
+        UE_LOG(LogRollbackCore, Verbose, TEXT("AdvanceFrame skipped: match state is not Running."));
+        return;
+    }
+
     const double SimStart = FPlatformTime::Seconds();
     SimulateFrame(CurrentFrame);
     const double SimEnd = FPlatformTime::Seconds();
@@ -436,6 +588,16 @@ void URollbackManager::CancelRollback(int32 Frame, const FString& Reason)
 bool URollbackManager::RollbackToFrame(int32 Frame, int32 EarliestMismatchFrame)
 {
     if (Frame >= CurrentFrame || Frame < 0) return false;
+
+    // FORK: nothing exists before the agreed start frame (this machine may have a few
+    // locally-played snapshots there, the peer has none; replaying from them would
+    // desync the two). Cancelled exactly like a too-deep rollback. MatchStartFrame is 0
+    // outside a handshaked match, so this never fires offline.
+    if (Frame < MatchStartFrame)
+    {
+        CancelRollback(Frame, TEXT("BeforeMatchStart"));
+        return false;
+    }
 
     // FORK: depth limit first, before anything is touched. MaxRollbackDepthFrames
     // existed in the settings but nothing read it, so a stale correction could

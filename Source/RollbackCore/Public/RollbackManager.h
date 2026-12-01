@@ -10,6 +10,7 @@
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "RollbackEntity.h"
+#include "RollbackNetTypes.h"
 #include "RollbackStateComponent.h"
 #include "Containers/Ticker.h"
 #include "RollbackManager.generated.h"
@@ -49,6 +50,10 @@ struct FRollbackDebugFrameRecord
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FRollbackDesyncSignature, int32, Frame, const FString&, EntityName, int32, ChecksumMismatch);
 
+// FORK: match-start handshake events (see BeginNetworkMatch).
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FRollbackMatchStartedSignature, int32, StartFrame, int32, Seed);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FRollbackMatchStartFailedSignature, const FString&, Reason);
+
 UCLASS()
 class ROLLBACKCORE_API URollbackManager : public UWorldSubsystem
 {
@@ -65,8 +70,54 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Rollback")
     void UnregisterEntity(TScriptInterface<IRollbackEntity> Entity);
 
+    /**
+     * FORK: simulates one frame. Does nothing while the match state is not Running
+     * (waiting for the handshake, or failed): frames must not be consumed before both
+     * machines agreed on frame 0.
+     */
     UFUNCTION(BlueprintCallable, Category = "Rollback")
     void AdvanceFrame();
+
+    /**
+     * FORK: starts the match-start handshake with the connected peer(s). Builds this
+     * machine's FRollbackMatchConfig from its own state (tick rate, effective rollback
+     * depth, fingerprint interval, InputDelayFrames, registered entities, StartFrame =
+     * CurrentFrame), freezes the simulation (WaitingForPeer) and hands the proposal to
+     * URollbackNetSubsystem::BeginMatchHandshake. When both machines agree, CurrentFrame
+     * and MatchStartFrame become the agreed start frame, MatchSeed the agreed seed, the
+     * state goes to Running and OnMatchStarted fires; when they do not (a different
+     * config, a timeout, a peer on another build) the state goes to Failed and
+     * OnMatchStartFailed carries the reason. Register every entity BEFORE calling it:
+     * the roster is part of what is compared.
+     *
+     * GameConfigHash: game-defined extra that must match (character, stage, rules).
+     * SeedProposal: this machine's seed proposal, 0 = pick a random one.
+     * Returns false (state unchanged, reason in LastMatchFailReason and the log) when
+     * the handshake could not even start, e.g. no running transport or no peer.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Rollback|Match")
+    bool BeginNetworkMatch(int32 GameConfigHash = 0, int32 SeedProposal = 0);
+
+    /**
+     * FORK: advances the handshake (timeout, agreement, failure) without waiting for a
+     * tick. Tick() calls it every engine tick while the match is not Running; a test
+     * that drives frames by hand calls it directly.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Rollback|Match")
+    void PollMatchHandshake();
+
+    UFUNCTION(BlueprintPure, Category = "Rollback|Match")
+    ERollbackMatchState GetMatchState() const { return MatchState; }
+
+    UFUNCTION(BlueprintPure, Category = "Rollback|Match")
+    int32 GetMatchSeed() const { return MatchSeed; }
+
+    UFUNCTION(BlueprintPure, Category = "Rollback|Match")
+    int32 GetMatchStartFrame() const { return MatchStartFrame; }
+
+    /** FORK: true once a handshake agreed; offline play never sets it. */
+    UFUNCTION(BlueprintPure, Category = "Rollback|Match")
+    bool IsNetworkMatch() const { return bNetworkMatch; }
 
     /**
      * Rewinds every entity to Frame and re-simulates up to the present.
@@ -187,6 +238,33 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback", meta = (ClampMin = "0"))
     int32 MaxRollbackDepthOverride = 0;
 
+    /**
+     * FORK: frames the local input of a networked fighter is delayed before it is used,
+     * from URollbackCoreSettings::DefaultInputDelayFrames at Initialize. Part of the
+     * match configuration both machines compare at the handshake. Set it BEFORE
+     * BeginNetworkMatch. Per-manager, like MaxRollbackDepthOverride.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match", meta = (ClampMin = "0", ClampMax = "10"))
+    int32 InputDelayFrames = 2;
+
+    /** FORK: the agreed match seed (valid after OnMatchStarted), 0 before. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
+    int32 MatchSeed = 0;
+
+    /** FORK: first frame of the match; RollbackToFrame refuses anything before it (no snapshots exist there). */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
+    int32 MatchStartFrame = 0;
+
+    /** FORK: why the last handshake failed, empty if none did. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
+    FString LastMatchFailReason;
+
+    UPROPERTY(BlueprintAssignable, Category = "Rollback|Match")
+    FRollbackMatchStartedSignature OnMatchStarted;
+
+    UPROPERTY(BlueprintAssignable, Category = "Rollback|Match")
+    FRollbackMatchStartFailedSignature OnMatchStartFailed;
+
     /** FORK: rollbacks refused (too deep, or an entity could not restore). */
     UPROPERTY(BlueprintReadOnly, Category = "Rollback|Desync")
     int32 CancelledRollbackCount = 0;
@@ -271,6 +349,11 @@ private:
 
     FTSTicker::FDelegateHandle TickHandle;
     bool TickFunction(float DeltaTime);
+
+    // FORK: Running by default = offline play and every game that never starts a
+    // handshake behave exactly as before. Only BeginNetworkMatch leaves it.
+    ERollbackMatchState MatchState = ERollbackMatchState::Running;
+    bool bNetworkMatch = false;
 
     // FORK: double. A float accumulator loses low bits against the fixed step and
     // drifts measurably over a match.

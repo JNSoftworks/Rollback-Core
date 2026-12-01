@@ -76,6 +76,44 @@ public:
     /** FORK: hands over (and clears) the fingerprints received from peers. Duplicates are possible. */
     void ConsumeRemoteStateFingerprints(TArray<TPair<int32, uint32>>& Out);
 
+    /**
+     * FORK: starts the match-start handshake. Sends Local (the proposal) to every
+     * connected peer, reliably, and waits until every peer accepted it AND we accepted
+     * every peer's, which needs identical compared fields (see FRollbackMatchConfig).
+     * Fails (false + OutError) without a running transport or with no peer.
+     * A config that a peer sent BEFORE this call is kept and evaluated now, so the
+     * two machines may call Begin in any order. Poll GetMatchHandshakeState();
+     * URollbackManager::BeginNetworkMatch wraps all of it for a game.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Rollback|Network|Match")
+    bool BeginMatchHandshake(const FRollbackMatchConfig& Local, FString& OutError);
+
+    /** FORK: WaitingForPeer while a handshake runs, Failed after one failed, Running otherwise (agreed, or none was started). */
+    UFUNCTION(BlueprintPure, Category = "Rollback|Network|Match")
+    ERollbackMatchState GetMatchHandshakeState() const { return MatchHandshakeState; }
+
+    /** FORK: true once a handshake ended in agreement (GetAgreedMatchConfig is then valid). */
+    UFUNCTION(BlueprintPure, Category = "Rollback|Network|Match")
+    bool IsMatchAgreed() const { return bMatchAgreed; }
+
+    /** FORK: the local config with AgreedStartFrame and AgreedSeed filled in. Only meaningful when IsMatchAgreed(). */
+    UFUNCTION(BlueprintPure, Category = "Rollback|Network|Match")
+    FRollbackMatchConfig GetAgreedMatchConfig() const { return AgreedMatchConfig; }
+
+    UFUNCTION(BlueprintPure, Category = "Rollback|Network|Match")
+    FString GetMatchHandshakeFailReason() const { return MatchFailReason; }
+
+    /** FORK: abandons a running handshake (state Failed, reason "cancelled"); forgets an agreed or failed one (back to Running / not agreed). */
+    UFUNCTION(BlueprintCallable, Category = "Rollback|Network|Match")
+    void CancelMatchHandshake();
+
+    /**
+     * FORK: time-driven part of the handshake (timeout, proposals owed to peers that
+     * connected after Begin). Run by the subsystem tick and by URollbackManager::
+     * PollMatchHandshake, so a test that drives frames by hand can call either.
+     */
+    void TickMatchHandshake();
+
     UFUNCTION(BlueprintCallable, Category = "Rollback|Network")
     void BufferRemoteInputForRollback(int32 PlayerId, int32 Frame, FRollbackInput Input);
 
@@ -165,6 +203,15 @@ private:
         // FORK: per LOCAL player id, the highest contiguous frame THIS peer confirmed
         // (from the input-ack block of its packets). Only ever moves forward.
         TMap<int32, int32> AckedLocalFrame;
+
+        // FORK: match handshake bookkeeping of THIS peer. MatchConfig is the last one
+        // it sent (kept even before BeginMatchHandshake); the flags are per handshake.
+        bool bHasMatchConfig = false;
+        FRollbackMatchConfig MatchConfig;
+        bool bSentMatchProposal = false;
+        bool bSentMatchAccept = false;
+        bool bSentMatchReject = false;
+        bool bMatchPeerAccepted = false;
     };
 
     bool TickFunction(float DeltaTime);
@@ -180,7 +227,13 @@ private:
     bool SendHeartbeat(FRemotePeer& Peer);
     bool SendAck(FRemotePeer& Peer);
     bool SendInputPacket(FRemotePeer& Peer, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable);
-    bool SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable, const TArray<TPair<int32, uint32>>* Fingerprints = nullptr);
+    bool SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable, const TArray<TPair<int32, uint32>>* Fingerprints = nullptr, const FRollbackMatchConfig* MatchConfig = nullptr, uint8 MatchStatus = 0);
+
+    // FORK: match handshake plumbing (see BeginMatchHandshake).
+    bool SendMatchConfig(FRemotePeer& Peer, uint8 MatchStatus);
+    void EvaluateMatchHandshake();
+    void FailMatchHandshake(const FString& Reason);
+    void ResetPeerMatchState();
     bool SendRawPacket(const TArray<uint8>& Payload, TSharedRef<FInternetAddr> Destination, bool bApplySimulation);
     bool SendRawPacketNow(const TArray<uint8>& Payload, const FInternetAddr& Destination);
 
@@ -249,6 +302,19 @@ private:
 
     // FORK: fingerprints received and not yet consumed by the manager. Bounded.
     TArray<TPair<int32, uint32>> PendingRemoteFingerprints;
+
+    // FORK: match handshake state of this machine (see BeginMatchHandshake).
+    ERollbackMatchState MatchHandshakeState = ERollbackMatchState::Running;
+    bool bMatchHandshakeActive = false;
+    bool bMatchAgreed = false;
+    FRollbackMatchConfig LocalMatchConfig;
+    FRollbackMatchConfig AgreedMatchConfig;
+    FString MatchFailReason;
+    double MatchHandshakeStartSeconds = 0.0;
+    float MatchHandshakeTimeoutSeconds = 10.0f;
+
+    // FORK: endpoints already warned about a packet-version mismatch (log once per endpoint).
+    TSet<FString> VersionWarnedEndpoints;
 
     // FORK: packets still to be dropped by SimulateOutgoingBurstLoss.
     int32 BurstLossPacketsRemaining = 0;

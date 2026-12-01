@@ -9,6 +9,84 @@
 #include "RollbackStateComponent.h"
 #include "RollbackNetTypes.generated.h"
 
+// FORK: state of the match-start handshake (URollbackNetSubsystem::BeginMatchHandshake,
+// URollbackManager::BeginNetworkMatch). Running is the default and the only state an
+// offline game or a game that never starts a handshake ever sees: the simulation
+// free-runs exactly as before. WaitingForPeer freezes the simulation until both
+// machines agreed on the match configuration; Failed keeps it frozen for good and
+// carries a readable reason (a configuration that differs between the two machines
+// would otherwise show up much later as a desync nobody can explain).
+UENUM(BlueprintType)
+enum class ERollbackMatchState : uint8
+{
+    Running,
+    WaitingForPeer,
+    Failed,
+};
+
+/**
+ * FORK: what two machines must agree on before frame 0 of a networked match.
+ * Every field except StartFrame and SeedProposal is COMPARED: any difference refuses
+ * the match, naming each differing field (DescribeMismatch). StartFrame and
+ * SeedProposal are COMBINED instead of compared (the agreed values are the output
+ * fields at the bottom), so there is no host/client role: both machines compute the
+ * same result from the same two proposals.
+ *
+ * Everything is int32 on the wire and in Blueprint; the two hashes are uint32 values
+ * stored as int32 (bit pattern preserved).
+ */
+USTRUCT(BlueprintType)
+struct ROLLBACKCORE_API FRollbackMatchConfig
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 TickRateHz = 60;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 MaxRollbackDepthFrames = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 StateFingerprintIntervalFrames = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 InputDelayFrames = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 EntityCount = 0;
+
+    /** CRC of the registered entity ids in simulation order: same set of fighters/entities on both sides. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 EntityIdsHash = 0;
+
+    /** Game-defined extra (character, stage, rules...). 0 = unused. Compared like the rest. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 GameConfigHash = 0;
+
+    /** This machine's proposal for the first frame of the match; the agreed one is the max of all proposals. NOT compared. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 StartFrame = 0;
+
+    /** This machine's proposal for the match seed; the agreed seed folds every proposal. NOT compared. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rollback|Match")
+    int32 SeedProposal = 0;
+
+    /** Output of the handshake (not sent on the wire): the frame every machine starts the match at. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
+    int32 AgreedStartFrame = 0;
+
+    /** Output of the handshake (not sent on the wire): the match seed, identical on every machine. */
+    UPROPERTY(BlueprintReadOnly, Category = "Rollback|Match")
+    int32 AgreedSeed = 0;
+
+    /**
+     * Empty when Local and Remote are compatible; otherwise a readable reason naming
+     * EVERY differing compared field with both values, e.g.
+     * "InputDelayFrames differs (local 2, remote 3)".
+     */
+    static FString DescribeMismatch(const FRollbackMatchConfig& Local, const FRollbackMatchConfig& Remote);
+};
+
 USTRUCT(BlueprintType)
 struct FRollbackTransportConfig
 {

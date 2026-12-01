@@ -27,6 +27,22 @@ public:
                 ToolTip = "FORK: enforced. The deepest rollback URollbackManager::RollbackToFrame will perform; a deeper one is cancelled and counted as a desync. 0 = no limit. Larger values tolerate worse latency at the cost of CPU. URollbackManager::MaxRollbackDepthOverride overrides it per manager."))
     int32 MaxRollbackDepthFrames = 12;
 
+    // FORK: input delay. The local input of a networked fighter is used D frames after it
+    // was sampled, so the remote machine receives it before it has to simulate that
+    // frame instead of guessing it (fewer, shallower rollbacks). It is part of the
+    // match configuration both machines compare at the handshake. URollbackManager::
+    // InputDelayFrames overrides it per manager.
+    UPROPERTY(EditAnywhere, Config, Category = "Networking",
+        meta = (ClampMin = "0", ClampMax = "10", DisplayName = "Default Input Delay (frames)",
+                ToolTip = "Only applied to NETWORKED local input (a fighter that sends its input to a peer); offline play and replays are never delayed. Must match on both peers: the match handshake refuses a mismatch."))
+    int32 DefaultInputDelayFrames = 2;
+
+    // FORK: how long a match-start handshake waits for the other machine before it
+    // gives up with a readable "timed out" reason instead of freezing forever.
+    UPROPERTY(EditAnywhere, Config, Category = "Networking",
+        meta = (ClampMin = "0.1", DisplayName = "Match Handshake Timeout (seconds)"))
+    float MatchHandshakeTimeoutSeconds = 10.0f;
+
     UPROPERTY(EditAnywhere, Config, Category = "Networking",
         meta = (ClampMin = "1024", ClampMax = "65535", DisplayName = "Default Local Port"))
     int32 DefaultLocalPort = 7777;

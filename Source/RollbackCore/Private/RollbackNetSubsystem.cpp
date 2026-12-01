@@ -7,6 +7,7 @@
 
 #include "RollbackNetSubsystem.h"
 #include "RollbackCore.h"
+#include "RollbackCoreSettings.h"
 #include "RollbackStateComponent.h"
 
 #include "AddressInfoTypes.h"
@@ -27,7 +28,11 @@ namespace RollbackNet
     // FORK: bumped 2 -> 3. Every packet now ends with an input-ack block (uint8 count,
     // then count x (int32 player id, int32 contiguous frame)), so a v2 peer would read
     // the block as garbage or never confirm anything; reject it at the version check.
-    static constexpr uint8 PacketVersion = 3;
+    // FORK: bumped 3 -> 4. New packet type MatchConfig (6) for the match-start handshake.
+    // A v3 peer would silently ignore type 6, so the handshake would just hang until its
+    // timeout with no hint why; the version check turns that into a clear "update both
+    // games" message instead (see the once-per-endpoint warning in ProcessIncomingPayload).
+    static constexpr uint8 PacketVersion = 4;
 
     enum class EWirePacketType : uint8
     {
@@ -37,7 +42,55 @@ namespace RollbackNet
         Heartbeat = 4,
         // FORK: carries the state fingerprint block after the input-ack block.
         StateFingerprint = 5,
+        // FORK: carries a match-config block after the input-ack block: uint8 status
+        // (EMatchStatus) then the nine int32 fields of FRollbackMatchConfig. Reliable.
+        MatchConfig = 6,
     };
+
+    // FORK: status byte of a MatchConfig packet.
+    enum class EMatchStatus : uint8
+    {
+        Proposal = 0, // "this is my config"
+        Accept = 1,   // "this is my config, and yours matches it"
+        Reject = 2,   // "this is my config, and yours does NOT match it"
+    };
+
+    // FORK: wire layout of the compared + proposed fields. The agreed output fields
+    // (AgreedStartFrame / AgreedSeed) are derived on each machine and never sent.
+    static void SerializeMatchConfig(FArchive& Ar, FRollbackMatchConfig& Config)
+    {
+        Ar << Config.TickRateHz;
+        Ar << Config.MaxRollbackDepthFrames;
+        Ar << Config.StateFingerprintIntervalFrames;
+        Ar << Config.InputDelayFrames;
+        Ar << Config.EntityCount;
+        Ar << Config.EntityIdsHash;
+        Ar << Config.GameConfigHash;
+        Ar << Config.StartFrame;
+        Ar << Config.SeedProposal;
+    }
+}
+
+FString FRollbackMatchConfig::DescribeMismatch(const FRollbackMatchConfig& Local, const FRollbackMatchConfig& Remote)
+{
+    // FORK: StartFrame and SeedProposal are deliberately absent: they are combined
+    // (max / folded hash), not compared.
+    TArray<FString> Differences;
+    auto Check = [&Differences](const TCHAR* Name, int32 LocalValue, int32 RemoteValue)
+    {
+        if (LocalValue != RemoteValue)
+        {
+            Differences.Add(FString::Printf(TEXT("%s differs (local %d, remote %d)"), Name, LocalValue, RemoteValue));
+        }
+    };
+    Check(TEXT("TickRateHz"), Local.TickRateHz, Remote.TickRateHz);
+    Check(TEXT("MaxRollbackDepthFrames"), Local.MaxRollbackDepthFrames, Remote.MaxRollbackDepthFrames);
+    Check(TEXT("StateFingerprintIntervalFrames"), Local.StateFingerprintIntervalFrames, Remote.StateFingerprintIntervalFrames);
+    Check(TEXT("InputDelayFrames"), Local.InputDelayFrames, Remote.InputDelayFrames);
+    Check(TEXT("EntityCount"), Local.EntityCount, Remote.EntityCount);
+    Check(TEXT("EntityIdsHash"), Local.EntityIdsHash, Remote.EntityIdsHash);
+    Check(TEXT("GameConfigHash"), Local.GameConfigHash, Remote.GameConfigHash);
+    return FString::Join(Differences, TEXT("; "));
 }
 
 void URollbackNetSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -134,6 +187,13 @@ bool URollbackNetSubsystem::StartUdpPeer(const FRollbackTransportConfig& InConfi
 
 void URollbackNetSubsystem::StopTransport()
 {
+    // FORK: a handshake cannot outlive its socket; fail it with a reason instead of
+    // leaving the manager frozen in WaitingForPeer until the timeout.
+    if (bMatchHandshakeActive && MatchHandshakeState == ERollbackMatchState::WaitingForPeer)
+    {
+        FailMatchHandshake(TEXT("transport stopped before the match configuration was agreed"));
+    }
+
     for (FRemotePeer& Peer : Peers)
     {
         if (Peer.bConnected)
@@ -476,6 +536,7 @@ void URollbackNetSubsystem::FlushTransport()
     CheckPeerTimeouts(NowSeconds);
     SendHeartbeats(NowSeconds);
     UpdatePerformanceStats(NowSeconds);
+    TickMatchHandshake();
 
     for (FRemotePeer& Peer : Peers)
     {
@@ -555,6 +616,30 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
 
     Reader << Magic;
     Reader << Version;
+
+    // FORK: a packet with OUR magic but another version is a peer running a different
+    // build. It used to vanish silently, which looks like "the other player never
+    // connects". Say so once per endpoint, and if a match handshake is waiting on that
+    // very peer, fail it now with the reason instead of letting it time out.
+    if (!Reader.IsError() && Magic == RollbackNet::PacketMagic && Version != RollbackNet::PacketVersion)
+    {
+        const FString SenderKey = Sender->ToString(true);
+        bool bAlreadyWarned = false;
+        VersionWarnedEndpoints.Add(SenderKey, &bAlreadyWarned);
+        const FString VersionReason = FString::Printf(
+            TEXT("peer %s speaks rollback packet version %d, this build speaks %d; update both games"),
+            *SenderKey, static_cast<int32>(Version), static_cast<int32>(RollbackNet::PacketVersion));
+        if (!bAlreadyWarned)
+        {
+            UE_LOG(LogRollbackCore, Warning, TEXT("RollbackNet: %s."), *VersionReason);
+        }
+        if (bMatchHandshakeActive && MatchHandshakeState == ERollbackMatchState::WaitingForPeer && FindPeerByEndpoint(*Sender))
+        {
+            FailMatchHandshake(VersionReason);
+        }
+        return;
+    }
+
     Reader << PacketType;
     Reader << Sequence;
     Reader << AckSequence;
@@ -648,6 +733,24 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
         }
     }
 
+    // FORK: MatchConfig packets carry one more block after the ack block (uint8 status,
+    // nine int32 fields), parsed here before any state changes like the block above.
+    uint8 ParsedMatchStatus = 0;
+    FRollbackMatchConfig ParsedMatchConfig;
+    if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::MatchConfig))
+    {
+        Reader << ParsedMatchStatus;
+        if (Reader.IsError() || ParsedMatchStatus > static_cast<uint8>(RollbackNet::EMatchStatus::Reject))
+        {
+            return;
+        }
+        RollbackNet::SerializeMatchConfig(Reader, ParsedMatchConfig);
+        if (Reader.IsError())
+        {
+            return;
+        }
+    }
+
     FRemotePeer* Peer = FindPeerByEndpoint(*Sender);
 
     if (!Peer && Config.bAcceptFirstRemotePeer && Peers.Num() < Config.MaxPeers)
@@ -711,6 +814,44 @@ void URollbackNetSubsystem::ProcessIncomingPayload(const TArray<uint8>& Payload,
 
     if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::Ack))
     {
+        return;
+    }
+
+    if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::MatchConfig))
+    {
+        // Reliable packet: acknowledge it like a Hello, whatever we do with it.
+        Peer->bAckDirty = true;
+
+        // Always keep the newest config this peer sent: a config that arrives BEFORE
+        // our BeginMatchHandshake is evaluated when Begin is called.
+        Peer->MatchConfig = ParsedMatchConfig;
+        Peer->bHasMatchConfig = true;
+
+        if (!bMatchHandshakeActive || MatchHandshakeState != ERollbackMatchState::WaitingForPeer)
+        {
+            return;
+        }
+
+        if (ParsedMatchStatus == static_cast<uint8>(RollbackNet::EMatchStatus::Reject))
+        {
+            // The reject carries the peer's own config, so we can say WHY from here too.
+            const FString Why = FRollbackMatchConfig::DescribeMismatch(LocalMatchConfig, Peer->MatchConfig);
+            FailMatchHandshake(FString::Printf(TEXT("peer %s rejected our match configuration: %s"),
+                *Sender->ToString(true), Why.IsEmpty() ? TEXT("(it did not say why)") : *Why));
+            return;
+        }
+
+        // Accept is honoured only while WE are waiting: it answers our proposal, so a
+        // late duplicate of an old handshake's Accept can never complete a new one.
+        if (ParsedMatchStatus == static_cast<uint8>(RollbackNet::EMatchStatus::Accept))
+        {
+            Peer->bMatchPeerAccepted = true;
+        }
+
+        // Evaluate: mismatch -> Reject + fail; match -> we send our Accept (once per
+        // handshake and peer, which is what keeps this from ping-ponging); everybody
+        // accepted both ways -> agreed.
+        EvaluateMatchHandshake();
         return;
     }
 
@@ -919,13 +1060,224 @@ void URollbackNetSubsystem::SendStateFingerprint(int32 Frame, uint32 Fingerprint
     }
 }
 
+// ---------------------------------------------------------------------------------
+// FORK: match-start handshake. Today each machine starts counting frames when its
+// world opens, with no agreement on "frame 0 is now", on a seed, or on the settings
+// that change the simulation. A mismatch there (tick rate, rollback depth, input
+// delay, a different roster) only shows up much later as a desync nobody can explain.
+// This exchanges one reliable config packet per peer, refuses incompatible configs
+// with a readable reason, and combines the two free values symmetrically: no host
+// role, both machines compute the same start frame and seed from the same proposals.
+// ---------------------------------------------------------------------------------
+
+bool URollbackNetSubsystem::BeginMatchHandshake(const FRollbackMatchConfig& Local, FString& OutError)
+{
+    if (!Socket || !SocketSubsystem)
+    {
+        OutError = TEXT("StartUdpPeer must succeed before a match handshake can begin.");
+        return false;
+    }
+
+    if (!IsConnectedToPeer())
+    {
+        OutError = TEXT("A match handshake needs at least one connected peer (call ConnectToPeer first).");
+        return false;
+    }
+
+    LocalMatchConfig = Local;
+    AgreedMatchConfig = FRollbackMatchConfig();
+    MatchHandshakeState = ERollbackMatchState::WaitingForPeer;
+    bMatchHandshakeActive = true;
+    bMatchAgreed = false;
+    MatchFailReason.Reset();
+    MatchHandshakeStartSeconds = FPlatformTime::Seconds();
+
+    const URollbackCoreSettings* Settings = GetDefault<URollbackCoreSettings>();
+    MatchHandshakeTimeoutSeconds = Settings ? FMath::Max(0.1f, Settings->MatchHandshakeTimeoutSeconds) : 10.0f;
+
+    // Per-handshake flags start clean; the configs peers already sent are KEPT, they
+    // are evaluated right below (the two machines may call Begin in any order).
+    for (FRemotePeer& Peer : Peers)
+    {
+        Peer.bSentMatchProposal = false;
+        Peer.bSentMatchAccept = false;
+        Peer.bSentMatchReject = false;
+        Peer.bMatchPeerAccepted = false;
+    }
+
+    EvaluateMatchHandshake();
+    return true;
+}
+
+void URollbackNetSubsystem::CancelMatchHandshake()
+{
+    if (bMatchHandshakeActive && MatchHandshakeState == ERollbackMatchState::WaitingForPeer)
+    {
+        FailMatchHandshake(TEXT("match handshake cancelled"));
+        return;
+    }
+
+    MatchHandshakeState = ERollbackMatchState::Running;
+    bMatchHandshakeActive = false;
+    bMatchAgreed = false;
+    MatchFailReason.Reset();
+    AgreedMatchConfig = FRollbackMatchConfig();
+    ResetPeerMatchState();
+}
+
+void URollbackNetSubsystem::TickMatchHandshake()
+{
+    if (!bMatchHandshakeActive || MatchHandshakeState != ERollbackMatchState::WaitingForPeer)
+    {
+        return;
+    }
+
+    if (FPlatformTime::Seconds() - MatchHandshakeStartSeconds >= static_cast<double>(MatchHandshakeTimeoutSeconds))
+    {
+        FailMatchHandshake(TEXT("timed out waiting for the peer's match config"));
+        return;
+    }
+
+    // Also covers a peer that connected after Begin: it still is owed our proposal.
+    EvaluateMatchHandshake();
+}
+
+bool URollbackNetSubsystem::SendMatchConfig(FRemotePeer& Peer, uint8 MatchStatus)
+{
+    static const TArray<FNetworkInputFrame> EmptyInputs;
+    // Reliable: a lost proposal would otherwise stall the whole match until the timeout.
+    return SendPacket(Peer, static_cast<uint8>(RollbackNet::EWirePacketType::MatchConfig), EmptyInputs, true, nullptr, &LocalMatchConfig, MatchStatus);
+}
+
+void URollbackNetSubsystem::EvaluateMatchHandshake()
+{
+    if (!bMatchHandshakeActive || MatchHandshakeState != ERollbackMatchState::WaitingForPeer)
+    {
+        return;
+    }
+
+    bool bAnyPeer = false;
+    bool bEveryoneAgreed = true;
+    for (FRemotePeer& Peer : Peers)
+    {
+        if (!Peer.bConnected)
+        {
+            continue;
+        }
+        bAnyPeer = true;
+
+        if (!Peer.bSentMatchProposal)
+        {
+            Peer.bSentMatchProposal = true;
+            SendMatchConfig(Peer, static_cast<uint8>(RollbackNet::EMatchStatus::Proposal));
+        }
+
+        if (!Peer.bHasMatchConfig)
+        {
+            bEveryoneAgreed = false;
+            continue;
+        }
+
+        const FString Mismatch = FRollbackMatchConfig::DescribeMismatch(LocalMatchConfig, Peer.MatchConfig);
+        if (!Mismatch.IsEmpty())
+        {
+            // Tell the peer once (it normally detects the same thing from our proposal,
+            // but a Reject carries the explanation across even if it has not yet).
+            if (!Peer.bSentMatchReject)
+            {
+                Peer.bSentMatchReject = true;
+                SendMatchConfig(Peer, static_cast<uint8>(RollbackNet::EMatchStatus::Reject));
+            }
+            const FString PeerName = Peer.Endpoint.IsValid() ? Peer.Endpoint->ToString(true) : FString(TEXT("?"));
+            FailMatchHandshake(FString::Printf(TEXT("match configuration mismatch with peer %s: %s"), *PeerName, *Mismatch));
+            return;
+        }
+
+        // The peer's config is compatible: accept it, once per handshake and peer.
+        // Sending our Accept only when WE have not yet is the "no ping-pong" rule.
+        if (!Peer.bSentMatchAccept)
+        {
+            Peer.bSentMatchAccept = true;
+            SendMatchConfig(Peer, static_cast<uint8>(RollbackNet::EMatchStatus::Accept));
+        }
+
+        if (!Peer.bMatchPeerAccepted)
+        {
+            bEveryoneAgreed = false;
+        }
+    }
+
+    if (!bAnyPeer || !bEveryoneAgreed)
+    {
+        return;
+    }
+
+    // Agreed. Start frame: the highest proposal, so nobody has to rewind below its own
+    // past. Seed: every proposal sorted ascending and folded, the same on every
+    // machine and picked by none of them alone.
+    int32 StartFrame = LocalMatchConfig.StartFrame;
+    TArray<uint32> Seeds;
+    Seeds.Add(static_cast<uint32>(LocalMatchConfig.SeedProposal));
+    for (const FRemotePeer& Peer : Peers)
+    {
+        if (Peer.bConnected && Peer.bHasMatchConfig)
+        {
+            StartFrame = FMath::Max(StartFrame, Peer.MatchConfig.StartFrame);
+            Seeds.Add(static_cast<uint32>(Peer.MatchConfig.SeedProposal));
+        }
+    }
+    Seeds.Sort();
+    uint32 FoldedSeed = Seeds[0];
+    for (int32 Index = 1; Index < Seeds.Num(); ++Index)
+    {
+        FoldedSeed = HashCombineFast(FoldedSeed, Seeds[Index]);
+    }
+
+    AgreedMatchConfig = LocalMatchConfig;
+    AgreedMatchConfig.AgreedStartFrame = StartFrame;
+    AgreedMatchConfig.AgreedSeed = static_cast<int32>(FoldedSeed);
+    bMatchAgreed = true;
+    bMatchHandshakeActive = false;
+    MatchHandshakeState = ERollbackMatchState::Running;
+    MatchFailReason.Reset();
+    UE_LOG(LogRollbackCore, Display, TEXT("Match configuration agreed with %d peer(s): start frame %d, seed %d."),
+        Seeds.Num() - 1, AgreedMatchConfig.AgreedStartFrame, AgreedMatchConfig.AgreedSeed);
+    ResetPeerMatchState();
+}
+
+void URollbackNetSubsystem::FailMatchHandshake(const FString& Reason)
+{
+    MatchHandshakeState = ERollbackMatchState::Failed;
+    bMatchHandshakeActive = false;
+    bMatchAgreed = false;
+    MatchFailReason = Reason;
+    UE_LOG(LogRollbackCore, Warning, TEXT("Match handshake failed: %s"), *Reason);
+    ResetPeerMatchState();
+}
+
+void URollbackNetSubsystem::ResetPeerMatchState()
+{
+    // The handshake is over (agreed, failed or cancelled): forget the per-peer config
+    // and flags, so the next handshake can never evaluate a stale peer config.
+    for (FRemotePeer& Peer : Peers)
+    {
+        Peer.bHasMatchConfig = false;
+        Peer.MatchConfig = FRollbackMatchConfig();
+        Peer.bSentMatchProposal = false;
+        Peer.bSentMatchAccept = false;
+        Peer.bSentMatchReject = false;
+        Peer.bMatchPeerAccepted = false;
+    }
+}
+
+
 void URollbackNetSubsystem::ConsumeRemoteStateFingerprints(TArray<TPair<int32, uint32>>& Out)
 {
     Out.Append(PendingRemoteFingerprints);
     PendingRemoteFingerprints.Reset();
 }
 
-bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable, const TArray<TPair<int32, uint32>>* Fingerprints)
+bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, const TArray<FNetworkInputFrame>& InputFrames, bool bReliable, const TArray<TPair<int32, uint32>>* Fingerprints, const FRollbackMatchConfig* MatchConfig, uint8 MatchStatus)
 {
     if (!Peer.Endpoint.IsValid())
     {
@@ -1008,6 +1360,15 @@ bool URollbackNetSubsystem::SendPacket(FRemotePeer& Peer, uint8 PacketType, cons
             Writer << FingerprintFrame;
             Writer << Fingerprint;
         }
+    }
+
+    // FORK: match-config block, only for MatchConfig packets (see the reader).
+    if (PacketType == static_cast<uint8>(RollbackNet::EWirePacketType::MatchConfig))
+    {
+        uint8 StatusToWrite = MatchStatus;
+        FRollbackMatchConfig ConfigToWrite = MatchConfig ? *MatchConfig : FRollbackMatchConfig();
+        Writer << StatusToWrite;
+        RollbackNet::SerializeMatchConfig(Writer, ConfigToWrite);
     }
 
     if (Payload.Num() > Config.MaxPacketBytes)

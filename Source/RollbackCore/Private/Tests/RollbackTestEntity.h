@@ -107,3 +107,32 @@ public:
         LastEntityName = EntityName;
     }
 };
+
+/** FORK: records OnMatchStarted / OnMatchStartFailed of the match-start handshake. */
+UCLASS()
+class URollbackTestMatchListener : public UObject
+{
+    GENERATED_BODY()
+
+public:
+    int32 StartedCount = 0;
+    int32 StartedFrame = -1;
+    int32 StartedSeed = 0;
+    int32 FailedCount = 0;
+    FString LastFailReason;
+
+    UFUNCTION()
+    void OnStarted(int32 StartFrame, int32 Seed)
+    {
+        ++StartedCount;
+        StartedFrame = StartFrame;
+        StartedSeed = Seed;
+    }
+
+    UFUNCTION()
+    void OnFailed(const FString& Reason)
+    {
+        ++FailedCount;
+        LastFailReason = Reason;
+    }
+};
